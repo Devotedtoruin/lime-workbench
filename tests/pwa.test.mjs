@@ -104,7 +104,10 @@ const digest = bytes => `sha256-${createHash('sha256').update(bytes).digest('bas
 test('a clean in-memory build precaches every emitted JS/CSS file and public icon without editing sources', async () => {
   const files = (await readdir(new URL('public/', root), { recursive: true }))
     .map(path => path.replaceAll('\\', '/')).filter(path => /\.(svg|png|js|webmanifest)$/.test(path));
-  const sources = ['index.html', ...files.map(path => `public/${path}`)];
+  const assets = (await readdir(new URL('assets/', root), { recursive: true }))
+    .filter(path => /\.(svg|png)$/.test(path)).map(path => `assets/${path.replaceAll('\\', '/')}`);
+  assert.ok(assets.includes('assets/icons/timer.svg') && assets.includes('assets/brand.svg'));
+  const sources = ['index.html', ...assets, ...files.map(path => `public/${path}`)];
   const snapshot = () => Promise.all(sources.map(async path => digest(await readFile(new URL(path, root)))));
   const before = await snapshot();
   // CI tests a clean checkout before dist/ exists. Run the real output hooks, without writing it.
@@ -121,7 +124,10 @@ test('a clean in-memory build precaches every emitted JS/CSS file and public ico
   const chunks = output.filter(file => /\.(js|css)$/.test(file.fileName) && file.fileName !== 'sw.js');
   assert.ok(chunks.some(file => file.isDynamicEntry), 'the fixture must exercise lazy imports');
   assert.deepEqual(precache.chunks, Object.fromEntries(chunks.map(file => [`./${file.fileName}`, digest(file.code ?? file.source)])));
-  const images = files.filter(path => /\.(svg|png)$/.test(path));
+  const images = files.filter(path => /\.(svg|png)$/.test(path)).concat(assets);
+  for (const path of assets) {
+    assert.equal(digest(output.find(file => file.fileName === path).source), digest(await readFile(new URL(path, root))));
+  }
   assert.deepEqual(precache.images, images.sort().map(path => `./${path}`));
 });
 

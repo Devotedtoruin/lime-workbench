@@ -55,3 +55,14 @@ test('unmodified shortcuts and G navigation still resolve when the page owns the
   assert.equal(workbenchShortcut({ key: 'w' }), null);
   assert.equal(workbenchShortcut({ key: 'Tab' }, 'task'), null);
 });
+
+test('G routes to role pages without stealing editor keys or Ctrl+K', () => {
+  for (const [key, page] of Object.entries({ p: 'projects', b: 'bookmarks', k: 'notes', u: 'toolbox' })) {
+    assert.equal(workbenchShortcut({ key: key.toUpperCase() }, null, true), page);
+    assert.equal(workbenchShortcut({ key }), null);
+    assert.equal(workbenchShortcut({ key }, 'drawer', true), null);
+    assert.equal(workbenchShortcut({ key, target: { tagName: 'TEXTAREA' } }, null, true), null);
+    assert.equal(workbenchShortcut({ key, isComposing: true }, null, true), null);
+  }
+  assert.equal(workbenchShortcut(ctrlK, null, true), 'command');
+});

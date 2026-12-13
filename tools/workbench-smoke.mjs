@@ -12,6 +12,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { defaultState, parseBackup } from '../js/state.js';
 import { todayKey } from '../js/core.js';
 import { STORAGE_KEY } from '../js/storage.js';
+import { ALL_NAV_PAGES, ROLE_IDS } from '../js/roles.js';
+
+// Verify the actual view, not just the query string or a greeting that varies by role/time.
+const viewMarkers = {
+  home: '.home .role-trigger-btn', todo: '.task-list', projects: '.projects-page',
+  study: '.focus-hero', standup: '.standup-page', calendar: '.cal-grid',
+  bookmarks: '.bookmarks-page', notes: '.notes-page', toolbox: '.toolbox-page',
+  ledger: '.ledger-list', habits: '.habit-columns', sport: '.sport-form',
+  weather: '.weather-hero', me: '.settings-nav'
+};
+assert.deepEqual(Object.keys(viewMarkers).sort(), [...ALL_NAV_PAGES].sort(), 'Missing smoke view markers');
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const scope = '/lime-workbench/';
@@ -102,13 +113,19 @@ async function smoke({ send, errors }, base) {
     for (const type of ['rawKeyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, modifiers });
   };
   const size = width => send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: width < 860 });
-  const navigate = async (page, title) => {
+  const offlinePages = new Set();
+  const navigate = async page => {
     const url = base + '?page=' + page;
     const result = await send('Page.navigate', { url });
     assert.ok(!result.errorText, `${page}: ${result.errorText}`);
     await until(() => evaluate(`location.href === '${url}' && document.readyState === 'complete' &&
-      document.querySelector('h1')?.textContent.includes('${title}')`).catch(() => false), `load ${page}`);
-    await wait('document.documentElement.scrollWidth <= innerWidth');
+      !!document.querySelector('#mainContent h1')?.textContent.trim() &&
+      !!document.querySelector('#mainContent ${viewMarkers[page]}')`).catch(() => false), `load ${page} (${viewMarkers[page]})`);
+    await until(() => evaluate('document.documentElement.scrollWidth <= innerWidth'), `horizontal overflow: ${page}`);
+    if (!server.listening) {
+      assert.ok(await evaluate('!navigator.onLine && !!navigator.serviceWorker.controller'), `not SW-controlled offline: ${page}`);
+      offlinePages.add(page);
+    }
   };
   async function wrap(selector) {
     const controls = `Array.from(document.querySelector('${selector}').querySelectorAll('a[href],button,input,textarea,select'))
@@ -140,18 +157,30 @@ async function smoke({ send, errors }, base) {
   await send('Network.enable');
   await send('Network.setCacheDisabled', { cacheDisabled: true });
   await size(1440);
-  await navigate('home', '欢迎');
-  await wait('!!navigator.serviceWorker.controller');
-  const cached = await evaluate(`(async()=>{const keys=await caches.keys();return (await (await caches.open(keys[0])).keys()).length})()`);
-  assert.ok(cached >= 20, `cache size ${cached}`);
+  await navigate('home');
+  assert.equal(await evaluate(`document.querySelectorAll('.role-switcher button[aria-pressed]').length`), ROLE_IDS.length);
+  // Apply the default frame without importing links into the disposable task/ledger fixture.
+  const role = await evaluate(`document.querySelector('.role-switcher button[aria-pressed=true] strong').textContent.trim()`);
+  if (await evaluate(`document.querySelector('.role-seed-check input').checked`)) await click('.role-seed-check input');
+  await click('.role-switcher-actions .btn-primary');
+  await wait('!document.querySelector(".role-switcher")');
+  await until(() => evaluate('!!navigator.serviceWorker.controller'), 'service worker activation', 15000);
+  const cached = await evaluate(`(async()=>{
+    const keys = await caches.keys();
+    const cache = await caches.open(keys[0]);
+    return (await cache.keys()).map(req => new URL(req.url).pathname);
+  })()`);
+  const required = [...files.keys()].filter(path => /\.(js|css)$/.test(path) && path !== scope + 'sw.js');
+  required.push(scope + 'index.html', scope + 'assets/brand.svg', scope + 'assets/icons/timer.svg', scope + 'assets/img/sun.png');
+  assert.deepEqual(required.filter(path => !cached.includes(path)), [], 'Missing precached resources');
   assert.equal(await evaluate('performance.getEntriesByType("resource").some(r=>r.name.includes("TodoView-"))'), false);
   const setData = n => evaluate(`localStorage.setItem('${STORAGE_KEY}',${JSON.stringify(seed(n))})`);
   await setData(81);
   await send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
   server.close();
   server.closeAllConnections();
-  console.log(`SW installed: ${cached} responses; origin stopped, HTTP cache disabled`);
-  await navigate('todo', '任务与排期');
+  console.log(`SW installed: ${cached.length} responses; origin stopped, HTTP cache disabled`);
+  await navigate('todo');
   await click('.subtask-toggle-btn');
   await wait('!!document.querySelector(".inline-subtasks")');
   await bottom(81);
@@ -159,16 +188,16 @@ async function smoke({ send, errors }, base) {
   for (let n = 0; n < 81; n++) await key('ArrowDown');
   await wait('document.activeElement.dataset.vlistIndex === "80"');
   await key('e');
-  await wait('document.activeElement.matches(".modal input")');
-  await click('.modal-actions .btn-danger-text');
+  await wait('document.activeElement.matches("[aria-labelledby=task-dialog-title] input[autofocus]")');
+  await click('[aria-labelledby=task-dialog-title] .modal-actions .btn-danger-text');
   await wait('document.activeElement.matches(".confirm-modal button")');
   await wrap('.confirm-modal');
   await key('Escape');
   await wait('document.activeElement.dataset.vlistIndex === "80" && !document.querySelector("[role=dialog]")');
-  await click('.topbar-mini');
+  await click('.topbar-mini[title^="休息"]');
   await wait('!!document.activeElement.closest(".break-overlay")');
   await key('Escape');
-  await wait('document.activeElement.matches(".topbar-mini") && !document.querySelector(".break-overlay")');
+  await wait(`document.activeElement.matches('.topbar-mini[title^="休息"]') && !document.querySelector('.break-overlay')`);
   await click('.command-trigger');
   await wait('!!document.activeElement.closest(".command-overlay")');
   await key('Delete');
@@ -176,7 +205,7 @@ async function smoke({ send, errors }, base) {
   await wait('document.activeElement.matches(".command-trigger")');
   console.log('Desktop: expanded row, 81-row keyboard navigation, confirm, break, command OK');
   await size(390);
-  for (const trigger of ['.menu-btn', '.mobile-tab:last-child']) {
+  for (const trigger of ['.menu-btn', '.mobile-tab[aria-controls=workbench-rail]']) {
     await click(trigger);
     await wait('!!document.activeElement.closest(".rail.is-mobile-open")');
     await wrap('.rail.is-mobile-open');
@@ -190,20 +219,26 @@ async function smoke({ send, errors }, base) {
   await key('Delete');
   await wait('document.querySelectorAll(".virtual-flat-list > li").length === 80 && document.activeElement.dataset.vlistIndex === "79"');
   await setData(240);
-  await navigate('ledger', '账本');
+  await navigate('ledger');
   await bottom(240);
-  await navigate('todo', '任务与排期');
+  await navigate('todo');
   await bottom(240);
   await setData(80);
-  await navigate('ledger', '账本');
+  await navigate('ledger');
   await wait('document.querySelectorAll(".ledger-list > li").length === 80');
-  await navigate('todo', '任务与排期');
+  await navigate('todo');
   await wait('document.querySelectorAll(".task-list > li").length === 80');
   console.log('Mobile: both drawer triggers, Tab wrap, 80/81/240-row lists OK');
-  for (const [page, title] of Object.entries({ study: '专注', standup: '工作日报', calendar: '日历',
-    habits: '习惯', sport: '运动', weather: '天气', me: '设置', home: '欢迎' })) await navigate(page, title);
+  for (const page of ALL_NAV_PAGES) {
+    if (!offlinePages.has(page)) await navigate(page);
+    if (page === 'home') {
+      assert.equal(await evaluate(`document.querySelector('.role-trigger-btn span').textContent.trim()`), role);
+      assert.equal(await evaluate(`!!document.querySelector('.role-switcher')`), false, 'role prompt returned after reload');
+    }
+  }
+  assert.deepEqual(offlinePages, new Set(ALL_NAV_PAGES));
   assert.deepEqual(errors, []);
-  console.log('All 10 pages accessible offline; no uncaught page exceptions');
+  console.log(`All ${offlinePages.size} pages accessible offline; role retained; no uncaught page exceptions`);
 }
 
 const exe = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';

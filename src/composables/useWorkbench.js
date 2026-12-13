@@ -3,32 +3,39 @@ import { reactive, ref, computed, watch, toRaw } from 'vue';
 import { displayNameOf, avatarOf, todayKey, monthSummary, pad } from '../../js/core.js';
 import { defaultState, parseBackup, MAX_BACKUP_CHARS, validateText, TEXT_LIMITS, COLLECTION_LIMITS } from '../../js/state.js';
 import { createStateStore, unavailableStorage, STORAGE_KEY } from '../../js/storage.js';
-import { createExtensionStore, EXT_STORAGE_KEY } from '../../js/extension-store.js';
+import { createExtensionStore, EXT_STORAGE_KEY, decodeExtensions } from '../../js/extension-store.js';
 import {
-  defaultAppearance, loadAppearance, saveAppearance, applyAppearance, resetAppearance, WIDGET_NAMES
+  defaultAppearance, loadAppearance, saveAppearance, applyAppearance, resetAppearance, validateAppearance, WIDGET_NAMES, APPEARANCE_STORAGE_KEY
 } from '../../js/appearance.js';
 import {
   PRESETS, TIMER_PRESETS, makeInterval, makeTimer, makeDaily, makeOnce,
   pauseReminder, resumeReminder, scanDue, advance, progress, humanRemain, chime
 } from '../../js/reminders.js';
-import { CATEGORIES, parseCommand } from '../../js/command.js';
+import { CATEGORIES, parseCommand, normalizeLedgerCategory } from '../../js/command.js';
 import { remainingFocus, settleFocus, startFocus, pauseFocus, resetFocus } from '../../js/focus.js';
 import { upsertAlert, upsertAlerts, ackAlert, snoozeAlert, visibleAlerts, upcomingEntries, removeSourceAlerts } from '../../js/alerts.js';
 import { selectTodayTasks, uniqueTaskById } from '../../js/tasks.js';
 import { canCompleteFocusTask, completeFocusTask, disarmFocusTasks } from '../../js/focus-task.js';
-import { upsertNote, upsertLink, deleteNote, deleteLink, reorderLink, selectWorkspaceView, previewNoteBody } from '../../js/workspace.js';
+import { upsertNote, upsertLink, deleteNote, deleteLink, reorderLink } from '../../js/workspace.js';
 import {
   HABIT_LIMITS, HABIT_ICONS, habitDay, normaliseHabit, checkIn, clearDay, todayProgress
 } from '../../js/habits.js';
 import { workspaceNameOf } from '../../js/branding.js';
 import { INPUT_RULES, inRange } from '../../js/input-rules.js';
+import {
+  ROLE_IDS, ROLE_PROFILES, WEBSITE_CATALOG,
+  canonicalUrlKey, getRoleProfile, getRolePresetLinks,
+  planLinkImports, resolveRoleBlocks
+} from '../../js/roles.js';
 
 const RAIL_COLLAPSED_KEY = 'lime-rail-collapsed-v2';
 const BLOCKS_LAYOUT_KEY = 'lime-blocks-layout-v2';
 const STANDUP_DRAFT_KEY = 'lime-standup-draft-v1';
 const FOCUS_CHECKPOINT_MS = 30_000;
+const MAX_BUNDLE_CHARS = 4 * MAX_BACKUP_CHARS;
 
 export const DEFAULT_BLOCKS = [
+  { id: 'role-hub', title: '职业专属工作台', span: 12, core: true },
   { id: 'matrix', title: '四象限优先级矩阵', span: 8, widget: 'tasks' },
   { id: 'tasks', title: '今日任务清单', span: 4, core: true },
   { id: 'charts', title: '月度收支与分类图表', span: 8, widget: 'ledger' },
@@ -54,9 +61,13 @@ export const SPORTS = [
 export const PAGE_LABELS = {
   home: '今天',
   todo: '计划',
+  projects: '项目进度',
   study: '专注',
   standup: '日报',
   calendar: '日历与提醒',
+  bookmarks: '网址导航',
+  notes: '知识笔记库',
+  toolbox: '职业工具箱',
   ledger: '账本',
   habits: '生活习惯',
   sport: '运动',
@@ -78,6 +89,7 @@ export function useWorkbench() {
   // Below 45% the glass stops guaranteeing readable text on the saturated presets.
   if (appearance.opacity < 0.45) appearance.opacity = 0.45;
   const storageBlocked = ref(Boolean(store.readError));
+  const storageReadOnly = ref(!store.canWrite);
   const replacementRevision = ref(0);
   const nowTick = ref(Date.now());
   const minuteTick = ref(Date.now());
@@ -132,33 +144,18 @@ export function useWorkbench() {
 
   // 首页看板布局（顺序与跨列宽度持久化 + 模块显隐同步）
   function loadSavedBlocks() {
-    const defaults = DEFAULT_BLOCKS.map(b => ({ ...b }));
-    try {
-      const raw = JSON.parse(localStore.getItem(BLOCKS_LAYOUT_KEY) || 'null');
-      if (!Array.isArray(raw)) return defaults;
-      const byId = new Map(defaults.map(b => [b.id, b]));
-      const ordered = [];
-      for (const item of raw) {
-        if (item && byId.has(item.id)) {
-          const base = byId.get(item.id);
-          const span = [4, 6, 8, 12].includes(Number(item.span)) ? Number(item.span) : base.span;
-          ordered.push({ ...base, span });
-          byId.delete(item.id);
-        }
-      }
-      for (const rest of byId.values()) ordered.push(rest);
-      return ordered;
-    } catch {
-      return defaults;
-    }
+    try { return sanitizeBlocksLayout(JSON.parse(localStore.getItem(BLOCKS_LAYOUT_KEY))); }
+    catch { return sanitizeBlocksLayout(null); }
   }
   const blocks = ref(loadSavedBlocks());
   function persistBlocksLayout() {
     try {
       localStore.setItem(BLOCKS_LAYOUT_KEY, JSON.stringify(blocks.value.map(b => ({ id: b.id, span: b.span }))));
+      return true;
     } catch {
       blocks.value = loadSavedBlocks();
       showToast('看板布局保存失败，请检查本地存储');
+      return false;
     }
   }
   function isBlockVisible(blockOrId) {
@@ -176,10 +173,11 @@ export function useWorkbench() {
   );
   function moveBlock(blockId, delta) {
     const list = [...blocks.value];
-    const idx = list.findIndex(b => b.id === blockId);
-    if (idx < 0) return;
-    const target = idx + delta;
-    if (target < 0 || target >= list.length) return;
+    const visible = visibleBlocks.value;
+    const pos = visible.findIndex(b => b.id === blockId);
+    if (pos < 0 || !visible[pos + delta]) return;
+    const idx = list.indexOf(visible[pos]);
+    const target = list.indexOf(visible[pos + delta]);
     [list[idx], list[target]] = [list[target], list[idx]];
     blocks.value = list;
     persistBlocksLayout();
@@ -202,18 +200,76 @@ export function useWorkbench() {
     }
   }
   function resetBlocksLayout() {
-    if (!persist(null, { hiddenBlocks: [] })) return;
-    try { localStore.removeItem(BLOCKS_LAYOUT_KEY); } catch {
-      showToast('看板布局重置失败，请检查本地存储');
-      return;
-    }
-    blocks.value = DEFAULT_BLOCKS.map(b => ({ ...b }));
+    const resolved = resolveRoleBlocks(extState.roleId, DEFAULT_BLOCKS);
+    if (!persist(null, { hiddenBlocks: resolved.hiddenBlocks })) return;
+    if (applyLayoutDefaults(resolved)) showToast(`已恢复「${currentRole.value.name}」默认看板布局`);
+  }
+  function applyLayoutDefaults(resolved) {
+    blocks.value = resolved.blocks;
+    if (!persistBlocksLayout()) return false;
     const allTrue = Object.fromEntries(WIDGET_NAMES.map(name => [name, true]));
-    if (updateAppearance({ widgets: allTrue })) showToast('已恢复默认看板布局');
+    return updateAppearance({ widgets: allTrue });
+  }
+
+  // 多职业身份角色、模块映射与常用网站预设包
+  const currentRole = computed(() => getRoleProfile(extState.roleId));
+  const visibleNavPages = computed(() => {
+    if (extState.showAllModules) return PAGE_ORDER;
+    return currentRole.value.navPages;
+  });
+
+  // Presets remain available in the catalog without writing to a fresh or cleared store.
+  function stageWebsitePresets(candidates) {
+    const list = planLinkImports(state.links || [], candidates);
+    let added = 0;
+    for (const link of list) {
+      if (state.links.length >= COLLECTION_LIMITS.links) break;
+      try {
+        state.links = upsertLink(state.links, { ...link, id: nextId() });
+        added++;
+      } catch { /* skip invalid entry */ }
+    }
+    return added;
+  }
+
+  function importWebsitePresets(candidates, { silent = false } = {}) {
+    const added = stageWebsitePresets(candidates);
+    if (added && !save()) return 0;
+    if (!silent) showToast(added ? `已导入 ${added} 个常用网站` : '常用链接已达上限或没有新网站');
+    return added;
+  }
+
+  function applyRoleFrame(roleId, { applyLayout = true, seedLinks = true, silent = false } = {}) {
+    const profile = getRoleProfile(roleId);
+    const resolved = applyLayout && resolveRoleBlocks(profile.id, DEFAULT_BLOCKS);
+    const imported = seedLinks ? stageWebsitePresets(getRolePresetLinks(profile.id)) : 0;
+    const patch = { roleId: profile.id, roleChosen: true, roleLinksSeeded: seedLinks || extState.roleLinksSeeded };
+    if (resolved) patch.hiddenBlocks = resolved.hiddenBlocks;
+    if (!persist(imported ? state : null, patch)) return false;
+    if (resolved && !applyLayoutDefaults(resolved)) return false;
+
+    if (!extState.showAllModules && !profile.navPages.includes(currentPage.value)) {
+      goto('home');
+    }
+
+    if (!silent) {
+      const suffix = imported > 0 ? `，并自动记录 ${imported} 个常用网站` : '';
+      showToast(`已切换至「${profile.name}」工作台视图${suffix}`);
+    }
+    return true;
+  }
+
+  function dismissRolePrompt() {
+    return persist(null, { roleChosen: true });
+  }
+
+  function toggleShowAllModules() {
+    if (!persist(null, { showAllModules: !extState.showAllModules })) return;
+    showToast(extState.showAllModules ? '已展开全部侧栏功能模块' : `已按「${currentRole.value.name}」聚焦常用模块`);
   }
 
   // 跨页快捷预填状态与日报草稿持久化
-  const prefillState = reactive({ sport: null, habits: null, todo: null, ledger: null, note: null, link: null, kind: '' });
+  const prefillState = reactive({ sport: null, water: null, steps: null, reminder: null, todo: null, ledger: null, note: null, link: null, kind: '' });
   function consumePrefill(page) {
     const data = prefillState[page];
     prefillState[page] = null;
@@ -370,6 +426,7 @@ export function useWorkbench() {
       if (candidate) {
         retryBackgroundAt = 0;
         storageBlocked.value = false;
+        storageReadOnly.value = false;
       }
       return true;
     } catch (error) {
@@ -379,6 +436,7 @@ export function useWorkbench() {
       const quota = ['QuotaExceededError', 'NS_ERROR_DOM_QUOTA_REACHED'].includes(error?.name);
       if (quota) retryBackgroundAt = Date.now() + FOCUS_CHECKPOINT_MS;
       if (!store.canWrite || quota) storageBlocked.value = true;
+      storageReadOnly.value = !store.canWrite;
       const message = String(error?.message || '');
       if (quota) showToast('保存失败：本地存储空间不足，请先导出并清理记录');
       else if (message.startsWith('Invalid backup:')) showToast('数据超出可保存上限或格式异常，请先导出并清理记录');
@@ -407,6 +465,7 @@ export function useWorkbench() {
       Object.assign(state, latest);
       storageBlocked.value = false;
     } catch { storageBlocked.value = true; }
+    finally { storageReadOnly.value = !store.canWrite; }
   }
   window.addEventListener('storage', event => {
     if (event.storageArea && event.storageArea !== localStore) return;
@@ -473,8 +532,23 @@ export function useWorkbench() {
   // direction: moving down the rail slides the new page in from below, moving up slides it in
   // from above, which gives the rail a spatial memory. Firefox without support simply swaps
   // immediately — the same page, just without the transition.
-  const PAGE_ORDER = ['home', 'todo', 'study', 'standup', 'calendar', 'ledger', 'habits', 'sport', 'weather', 'me'];
+  const PAGE_ORDER = ['home', 'todo', 'projects', 'study', 'standup', 'calendar', 'bookmarks', 'notes', 'toolbox', 'ledger', 'habits', 'sport', 'weather', 'me'];
   const todoFilter = ref('today');
+  const toolboxTarget = ref({ group: '', tool: '', ts: 0 });
+  const focusEntity = ref({ kind: '', id: null, ts: 0 });
+  function openToolbox(group = '', tool = '') {
+    toolboxTarget.value = { group: String(group || ''), tool: String(tool || ''), ts: Date.now() };
+    goto('toolbox');
+  }
+  function openEntity(item) {
+    if (!item || !item.page) return;
+    focusEntity.value = {
+      kind: String(item.kind || ''),
+      id: item.entityId ?? null,
+      ts: Date.now()
+    };
+    goto(item.page);
+  }
 
   function commitPage(target) {
     currentPage.value = target;
@@ -1197,12 +1271,14 @@ export function useWorkbench() {
   const allLedgerCategories = computed(() => {
     const custom = Array.isArray(state.settings.ledgerCats) ? state.settings.ledgerCats : [];
     const seen = new Set(CATEGORIES);
+    const seenClean = new Set(CATEGORIES.map(c => c.replace(/^[^\s]+\s*/, '').trim()));
     const extras = [];
     for (const c of custom) {
-      const formatted = c.startsWith('🏷 ') ? c : `🏷 ${c}`;
-      if (!seen.has(formatted) && !seen.has(c)) {
-        seen.add(formatted);
-        extras.push(formatted);
+      const clean = String(c || '').replace(/^🏷\s*/, '').trim();
+      if (clean && !seen.has(clean) && !seenClean.has(clean)) {
+        seen.add(clean);
+        seenClean.add(clean);
+        extras.push(clean);
       }
     }
     return [...CATEGORIES, ...extras];
@@ -1219,27 +1295,34 @@ export function useWorkbench() {
       showToast('自定义分类已达上限');
       return null;
     }
-    if (current.includes(clean) || CATEGORIES.some(c => c.slice(2).trim() === clean || c === clean)) {
+    if (
+      current.some(c => String(c).replace(/^🏷\s*/, '').trim() === clean) ||
+      CATEGORIES.some(c => c.replace(/^[^\s]+\s*/, '').trim() === clean || c === clean)
+    ) {
       showToast('该分类已存在');
       return null;
     }
     state.settings.ledgerCats = [...current, clean];
     if (!save()) return null;
     showToast(`已添加分类「${clean}」`);
-    return `🏷 ${clean}`;
+    return clean;
   }
 
   function removeLedgerCategory(catLabel) {
     const raw = String(catLabel || '').replace(/^🏷\s*/, '').trim();
     const current = Array.isArray(state.settings.ledgerCats) ? state.settings.ledgerCats : [];
-    if (!current.includes(raw)) return false;
-    state.settings.ledgerCats = current.filter(c => c !== raw);
+    const exists = current.some(c => c === raw || String(c).replace(/^🏷\s*/, '').trim() === raw);
+    if (!exists) return false;
+    state.settings.ledgerCats = current.filter(c => c !== raw && String(c).replace(/^🏷\s*/, '').trim() !== raw);
     if (!save()) return false;
     showToast(`已移除自定义分类「${raw}」`);
     return true;
   }
 
-  function addLedgerRecord({ type = 'expense', amount, note = '', cat = CATEGORIES[0], date = todayKey() }) {
+  function addLedgerRecord(record) {
+    return persistLedgerRecord(record, null);
+  }
+  function persistLedgerRecord({ type = 'expense', amount, note = '', cat = CATEGORIES[0], date = todayKey() }, patch) {
     if (state.ledger.length >= COLLECTION_LIMITS.ledger) {
       showToast(`账目最多保存 ${COLLECTION_LIMITS.ledger} 条，请先导出并清理`);
       return false;
@@ -1260,11 +1343,10 @@ export function useWorkbench() {
       type: type === 'income' ? 'income' : 'expense',
       amount: amt,
       note: cleanNote,
-      cat: cat || CATEGORIES[0],
+      cat: normalizeLedgerCategory(cat || CATEGORIES[0]),
       date: when
     });
-    if (!save()) return false;
-    return true;
+    return persist(state, patch);
   }
 
   function updateLedgerRecord(id, { type, amount, note, cat, date }) {
@@ -1285,7 +1367,7 @@ export function useWorkbench() {
       type: (type ?? item.type) === 'income' ? 'income' : 'expense',
       amount: amt,
       note: cleanNote,
-      cat: (cat ?? item.cat) || CATEGORIES[0],
+      cat: normalizeLedgerCategory((cat ?? item.cat) || CATEGORIES[0]),
       date: when
     });
     if (!save()) return false;
@@ -1369,7 +1451,7 @@ export function useWorkbench() {
     }
     state.settings.ledgerTemplates.unshift({
       id: nextId(), name: clean, type: type === 'income' ? 'income' : 'expense', amount: amt,
-      cat: cat || CATEGORIES[0], note: String(note || '').trim() || clean,
+      cat: normalizeLedgerCategory(cat || CATEGORIES[0]), note: String(note || '').trim() || clean,
       frequency: ['daily', 'weekday', 'monthly', 'manual'].includes(frequency) ? frequency : 'manual',
       dayOfMonth: Math.min(31, Math.max(1, Number(dayOfMonth) || 1)), enabled: Boolean(enabled),
       lastPosted: '', reminderDays: Math.min(30, Math.max(0, Number(reminderDays) || 0))
@@ -1389,7 +1471,7 @@ export function useWorkbench() {
     }
     Object.assign(item, {
       name: clean, type: type === 'income' ? 'income' : 'expense', amount: amt,
-      cat: cat || CATEGORIES[0], note: String(note || '').trim() || clean,
+      cat: normalizeLedgerCategory(cat || CATEGORIES[0]), note: String(note || '').trim() || clean,
       frequency: ['daily', 'weekday', 'monthly', 'manual'].includes(frequency) ? frequency : 'manual',
       dayOfMonth: Math.min(31, Math.max(1, Number(dayOfMonth) || 1)), enabled: Boolean(enabled),
       reminderDays: Math.min(30, Math.max(0, Number(reminderDays) || 0))
@@ -1466,10 +1548,10 @@ export function useWorkbench() {
 
   // 每月固定支出与订阅预设
   const SUBSCRIPTION_PRESETS = [
-    { name: '房租与物业', amount: 2800, type: 'expense', cat: '🏠 居家', frequency: 'monthly', dayOfMonth: 1, reminderDays: 3, note: '每月固定房租与物业费' },
+    { name: '房租与物业', amount: 2800, type: 'expense', cat: '🏠 居住', frequency: 'monthly', dayOfMonth: 1, reminderDays: 3, note: '每月固定房租与物业费' },
     { name: '云服务订阅', amount: 68, type: 'expense', cat: '📚 学习', frequency: 'monthly', dayOfMonth: 5, reminderDays: 3, note: '云服务器与开发者工具订阅' },
     { name: '办公软件会员', amount: 35, type: 'expense', cat: '📚 学习', frequency: 'monthly', dayOfMonth: 10, reminderDays: 3, note: '效率与协作软件月度订阅' },
-    { name: '宽带与通讯套餐', amount: 99, type: 'expense', cat: '🏠 居家', frequency: 'monthly', dayOfMonth: 1, reminderDays: 3, note: '宽带及手机通讯月租' }
+    { name: '宽带与通讯套餐', amount: 99, type: 'expense', cat: '🏠 居住', frequency: 'monthly', dayOfMonth: 1, reminderDays: 3, note: '宽带及手机通讯月租' }
   ];
 
   // 月初/当月待确认固定账单（每月订阅模板在当月尚未确认入账且未跳过时生成待确认卡片）
@@ -1775,14 +1857,43 @@ export function useWorkbench() {
     return save();
   }
 
-  // 便签与链接操作（Workspace）
-  function saveNoteRecord({ id, title, body }) {
+  // 便签与知识笔记库操作（Workspace + noteMeta）
+  function getNoteMeta(id) {
+    const found = extState.noteMeta?.[String(id)];
+    return {
+      folder: found?.folder || '工作复盘',
+      pinned: Boolean(found?.pinned)
+    };
+  }
+  function nextNoteMeta(id, patch = {}) {
+    const key = String(id || '');
+    if (!key) return;
+    const prev = getNoteMeta(key);
+    return {
+      ...extState.noteMeta,
+      [key]: {
+        folder: patch.folder !== undefined ? String(patch.folder || '工作复盘').slice(0, 24) : prev.folder,
+        pinned: patch.pinned !== undefined ? Boolean(patch.pinned) : prev.pinned
+      }
+    };
+  }
+  function updateNoteMeta(id, patch) {
+    if (!state.notes.some(n => n.id === Number(id))) return false;
+    return persist(null, { noteMeta: nextNoteMeta(id, patch) }, { checkRelated: true });
+  }
+  function toggleNotePin(id) {
+    const prev = getNoteMeta(id);
+    updateNoteMeta(id, { pinned: !prev.pinned });
+  }
+
+  function saveNoteRecord({ id, title, body, folder, pinned }) {
     try {
       const record = { title: String(title || '').trim(), body: String(body || '') };
       record.id = id ? Number(id) : nextId();
+      while (!id && Object.hasOwn(extState.noteMeta, record.id)) record.id = nextId();
       state.notes = upsertNote(state.notes || [], record, Date.now());
-      if (!save()) return false;
-      return true;
+      const patch = folder === undefined && pinned === undefined ? null : { noteMeta: nextNoteMeta(record.id, { folder, pinned }) };
+      return persist(state, patch, { checkRelated: true }) && record.id;
     } catch (err) {
       showToast(err.message || '便签内容无效');
       return false;
@@ -1793,20 +1904,68 @@ export function useWorkbench() {
     const index = state.notes.findIndex(n => n.id === id);
     const target = state.notes[index];
     if (!target) return;
+    const prev = extState.noteMeta[id];
+    const noteMeta = { ...extState.noteMeta };
+    delete noteMeta[id];
     state.notes = deleteNote(state.notes, id);
-    if (!save()) return;
-    showUndo(`已删除便签「${target.title}」`, () => {
-      if (restoreRow(state.notes, index, target)) save();
+    if (!persist(state, prev ? { noteMeta } : null, { checkRelated: true })) return;
+    showUndo(`已删除笔记「${target.title}」`, () => {
+      if (!restoreRow(state.notes, index, target)) return;
+      persist(state, prev ? { noteMeta: { ...extState.noteMeta, [id]: prev } } : null, { checkRelated: true });
     });
   }
 
-  function saveLinkRecord({ id, title, url }) {
+  // 网址导航与常用链接操作（Workspace + linkMeta）
+  function getLinkMeta(url) {
+    const key = canonicalUrlKey(url);
+    const saved = extState.linkMeta?.[key];
+    if (saved) return saved;
+    const matched = WEBSITE_CATALOG.find(item => canonicalUrlKey(item.url) === key);
+    return {
+      category: matched?.category || '通用效率',
+      desc: matched?.desc || '',
+      pinned: false,
+      visits: 0,
+      lastVisitedAt: 0
+    };
+  }
+  function nextLinkMeta(url, patch = {}) {
+    const key = canonicalUrlKey(url);
+    if (!key) return;
+    const prev = getLinkMeta(url);
+    return {
+      ...extState.linkMeta,
+      [key]: {
+        category: patch.category !== undefined ? String(patch.category || '通用效率').slice(0, 24) : prev.category,
+        desc: patch.desc !== undefined ? String(patch.desc || '').slice(0, 120) : prev.desc,
+        pinned: patch.pinned !== undefined ? Boolean(patch.pinned) : prev.pinned,
+        visits: patch.visits !== undefined ? Math.max(0, Number(patch.visits) || 0) : prev.visits,
+        lastVisitedAt: patch.lastVisitedAt !== undefined ? Math.max(0, Number(patch.lastVisitedAt) || 0) : prev.lastVisitedAt
+      }
+    };
+  }
+  function updateLinkMeta(url, patch) {
+    const linkMeta = nextLinkMeta(url, patch);
+    return Boolean(linkMeta) && persist(null, { linkMeta }, { checkRelated: true });
+  }
+  function toggleLinkPin(url) {
+    const cur = getLinkMeta(url);
+    updateLinkMeta(url, { pinned: !cur.pinned });
+  }
+  function recordLinkVisit(url) {
+    const cur = getLinkMeta(url);
+    updateLinkMeta(url, { visits: (cur.visits || 0) + 1, lastVisitedAt: Date.now() });
+  }
+
+  function saveLinkRecord({ id, title, url, category, desc, pinned }) {
     try {
       const record = { title: String(title || '').trim(), url: String(url || '').trim() };
       record.id = id ? Number(id) : nextId();
       state.links = upsertLink(state.links || [], record, Date.now());
-      if (!save()) return false;
-      return true;
+      const saved = state.links.find(link => link.id === record.id);
+      const patch = category === undefined && desc === undefined && pinned === undefined
+        ? null : { linkMeta: nextLinkMeta(saved.url, { category, desc, pinned }) };
+      return persist(state, patch, { checkRelated: true });
     } catch (err) {
       showToast(err.message || '请输入有效的名称和 https:// 网址');
       return false;
@@ -1831,6 +1990,277 @@ export function useWorkbench() {
     } catch (err) {
       showToast(err.message || '排序失败');
     }
+  }
+
+  // 项目进度 / 客户合同与回款 / 课程与备考看板（Projects）
+  const projectsList = computed(() => extState.projects || []);
+  function addProject(payload = {}) {
+    const name = String(payload.name || '').trim();
+    if (!name) {
+      showToast('请填写项目 / 客户 / 课程名称');
+      return false;
+    }
+    const milestones = Array.isArray(payload.milestones)
+      ? payload.milestones
+        .map(m => (typeof m === 'string' ? { text: m, done: false } : m))
+        .filter(m => m && String(m.text || '').trim())
+        .map((m, idx) => ({
+          id: `ms-${Date.now()}-${idx}`,
+          text: String(m.text).trim().slice(0, 120),
+          done: Boolean(m.done)
+        }))
+      : [];
+    const entry = {
+      id: `proj-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      mode: ['milestone', 'client', 'course'].includes(payload.mode) ? payload.mode : (currentRole.value.defaultProjectMode || 'milestone'),
+      name: name.slice(0, 80),
+      meta: String(payload.meta || '').trim().slice(0, 100),
+      target: String(payload.target || '').trim().slice(0, 140),
+      status: ['active', 'done', 'paused'].includes(payload.status) ? payload.status : 'active',
+      amount: Math.max(0, Number(payload.amount) || 0),
+      paidRecorded: Boolean(payload.paidRecorded),
+      paidAt: Number(payload.paidAt) || 0,
+      deadline: /^\d{4}-\d{2}-\d{2}$/.test(String(payload.deadline || '')) ? String(payload.deadline) : '',
+      milestones,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    if (extState.projects.length >= 80 || milestones.length > 40) {
+      showToast('最多保存 80 个项目，每个项目最多 40 个节点');
+      return false;
+    }
+    if (!persist(null, { projects: [entry, ...extState.projects] })) return false;
+    showToast(`已创建「${entry.name}」`);
+    return entry;
+  }
+  function updateProject(projectId, patch = {}) {
+    const list = [...(extState.projects || [])];
+    const idx = list.findIndex(p => p.id === projectId);
+    if (idx < 0) return false;
+    const prev = list[idx];
+    const nextName = patch.name !== undefined ? String(patch.name).trim().slice(0, 80) : prev.name;
+    if (!nextName) {
+      showToast('名称不能为空');
+      return false;
+    }
+    list[idx] = {
+      ...prev,
+      mode: ['milestone', 'client', 'course'].includes(patch.mode) ? patch.mode : prev.mode,
+      name: nextName,
+      meta: patch.meta !== undefined ? String(patch.meta).trim().slice(0, 100) : prev.meta,
+      target: patch.target !== undefined ? String(patch.target).trim().slice(0, 140) : prev.target,
+      status: ['active', 'done', 'paused'].includes(patch.status) ? patch.status : prev.status,
+      amount: patch.amount !== undefined ? Math.max(0, Number(patch.amount) || 0) : prev.amount,
+      paidRecorded: patch.paidRecorded !== undefined ? Boolean(patch.paidRecorded) : Boolean(prev.paidRecorded),
+      paidAt: patch.paidAt !== undefined ? (Number(patch.paidAt) || 0) : (Number(prev.paidAt) || 0),
+      deadline: patch.deadline !== undefined ? (/^\d{4}-\d{2}-\d{2}$/.test(String(patch.deadline)) ? String(patch.deadline) : '') : prev.deadline,
+      updatedAt: Date.now()
+    };
+    return persist(null, { projects: list });
+  }
+  function deleteProject(projectId) {
+    const before = [...(extState.projects || [])];
+    const target = before.find(p => p.id === projectId);
+    if (!target) return false;
+    const index = before.indexOf(target);
+    if (!persist(null, { projects: before.filter(p => p.id !== projectId) })) return false;
+    showUndo(`已删除「${target.name}」`, () => {
+      const projects = [...extState.projects];
+      if (projects.length >= 80) return showToast('项目已满，无法恢复');
+      if (restoreRow(projects, index, target)) persist(null, { projects });
+    });
+    return true;
+  }
+  function addProjectMilestone(projectId, text) {
+    const clean = String(text || '').trim().slice(0, 120);
+    if (!clean) {
+      showToast('请输入节点名称');
+      return false;
+    }
+    const project = extState.projects.find(p => p.id === projectId);
+    if (!project) return false;
+    if (project.milestones.length >= 40) {
+      showToast('每个项目最多 40 个节点');
+      return false;
+    }
+    const projects = extState.projects.map(p => {
+      if (p.id !== projectId) return p;
+      const ms = [...p.milestones, { id: `ms-${nextId()}`, text: clean, done: false }];
+      return { ...p, milestones: ms, updatedAt: Date.now() };
+    });
+    return persist(null, { projects });
+  }
+  function toggleProjectMilestone(projectId, milestoneId) {
+    const projects = extState.projects.map(p => {
+      if (p.id !== projectId) return p;
+      const ms = (p.milestones || []).map(m => m.id === milestoneId ? { ...m, done: !m.done } : m);
+      const allDone = ms.length > 0 && ms.every(m => m.done);
+      return {
+        ...p,
+        milestones: ms,
+        status: allDone ? 'done' : p.status === 'done' ? 'active' : p.status,
+        updatedAt: Date.now()
+      };
+    });
+    return persist(null, { projects });
+  }
+  function deleteProjectMilestone(projectId, milestoneId) {
+    const projects = extState.projects.map(p => {
+      if (p.id !== projectId) return p;
+      return {
+        ...p,
+        milestones: (p.milestones || []).filter(m => m.id !== milestoneId),
+        updatedAt: Date.now()
+      };
+    });
+    return persist(null, { projects });
+  }
+  function editProjectMilestone(projectId, milestoneId, text) {
+    const clean = String(text || '').trim().slice(0, 120);
+    if (!clean) {
+      showToast('节点名称不能为空');
+      return false;
+    }
+    const projects = extState.projects.map(p => {
+      if (p.id !== projectId) return p;
+      return {
+        ...p,
+        milestones: (p.milestones || []).map(m => m.id === milestoneId ? { ...m, text: clean } : m),
+        updatedAt: Date.now()
+      };
+    });
+    if (!persist(null, { projects })) return false;
+    showToast('节点已更新');
+    return true;
+  }
+  function pushMilestoneToTodo(project, milestone) {
+    if (!project || !milestone) return false;
+    const targetText = `[${project.name}] ${milestone.text}`;
+    const exists = (state.todos || []).some(t => !t.done && t.text === targetText);
+    if (exists) {
+      showToast(`「${milestone.text}」已在未完成待办中`);
+      return false;
+    }
+    const task = addTodo(targetText, {
+      text: targetText,
+      bucket: 'today',
+      date: project.deadline || todayStr.value,
+      priority: 'high',
+      tag: project.mode === 'course' ? '学习课程' : project.mode === 'client' ? '客户交付' : '项目里程碑'
+    });
+    if (task) showToast(`已推送「${milestone.text}」至今日待办`);
+    return Boolean(task);
+  }
+  function recordProjectPaymentToLedger(selected, amount, noteLabel = '') {
+    const project = extState.projects.find(p => p.id === selected?.id);
+    if (!project) return false;
+    if (project.paidRecorded) {
+      showToast('该项目款项已全额入账，如需调整请前往账本编辑');
+      return false;
+    }
+    const val = Number(amount || project?.amount || 0);
+    if (!Number.isFinite(val) || val <= 0) {
+      showToast('请输入有效的入账金额');
+      return false;
+    }
+    const now = Date.now();
+    const projects = extState.projects.map(p => p.id === project.id ? { ...p, paidRecorded: true, paidAt: now, updatedAt: now } : p);
+    const ok = persistLedgerRecord({
+      type: 'income',
+      amount: val,
+      cat: '💼 收入',
+      note: `${project?.name || '客户项目'}${noteLabel ? ` · ${noteLabel}` : ' 回款'}`
+    }, { projects });
+    if (ok) {
+      showToast(`已记入账本收入 ¥${val.toFixed(2)}`);
+    }
+    return ok;
+  }
+  function seedRoleSampleProjects(roleId = currentRole.value.id) {
+    const presets = {
+      developer: [
+        {
+          mode: 'milestone',
+          name: '工作台 v2.4 核心重构',
+          meta: '前端工程 · Vue 3 + Vite',
+          target: '完成导航扩容与单元测试全量绿灯',
+          deadline: todayStr.value,
+          milestones: [
+            { text: '梳理本地存储 Schema 兼容校验', done: true },
+            { text: '完成响应式看板与快捷键接入', done: false },
+            { text: '补充核心模块单测并执行静态构建', done: false }
+          ]
+        }
+      ],
+      creator: [
+        {
+          mode: 'milestone',
+          name: '新品落地页视觉升级',
+          meta: 'UI/UX 设计 · Figma 交付',
+          target: '输出暗色适配规范与高对比组件库',
+          deadline: todayStr.value,
+          milestones: [
+            { text: '检查主按钮 WCAG AA 对比度', done: true },
+            { text: '导出字体与间距比例尺 Token', done: false },
+            { text: '设计评审走查与动效标注', done: false }
+          ]
+        }
+      ],
+      student: [
+        {
+          mode: 'course',
+          name: '数据结构与算法专项复盘',
+          meta: '专业核心课 · 4 学分',
+          target: '完成图论与动态规划专题刷题与错题卡片',
+          deadline: todayStr.value,
+          milestones: [
+            { text: '整理树与图遍历模板笔记', done: true },
+            { text: '完成 15 道经典动态规划题解', done: false },
+            { text: '全真限时模考与耗时分析', done: false }
+          ]
+        }
+      ],
+      freelance: [
+        {
+          mode: 'client',
+          name: '品牌官网改版与前端交付',
+          meta: '客户 A · 首付 40% / 验收 60%',
+          target: '本周五前完成响应式页面联调与尾款请款',
+          amount: 12000,
+          deadline: todayStr.value,
+          milestones: [
+            { text: '签约确认需求并收到 40% 首付款', done: true },
+            { text: '完成核心交互页面部署预览', done: false },
+            { text: '提交最终交付包并开具发票请尾款', done: false }
+          ]
+        }
+      ],
+      general: [
+        {
+          mode: 'milestone',
+          name: '个人月度效能提升计划',
+          meta: '日常目标 · 每周复盘',
+          target: '建立稳定的任务整理与知识沉淀节奏',
+          deadline: todayStr.value,
+          milestones: [
+            { text: '整理本周高优待办与常用网址书签', done: true },
+            { text: '沉淀 2 篇工作复盘 Markdown 笔记', done: false },
+            { text: '核对本月预算水位与固定账单', done: false }
+          ]
+        }
+      ]
+    };
+    const list = presets[roleId] || presets.general;
+    const existingNames = new Set((extState.projects || []).map(p => p.name));
+    let count = 0;
+    for (const tpl of list) {
+      if (!existingNames.has(tpl.name)) {
+        addProject(tpl);
+        count++;
+      }
+    }
+    if (!count) showToast('示例项目已在看板中');
+    return count;
   }
 
   // 提醒与到期扫描
@@ -2009,7 +2439,10 @@ export function useWorkbench() {
   function execShortcut(shortcut) {
     if (!shortcut || !shortcut.page) return false;
     if (shortcut.kind === 'prefill' && shortcut.payload) {
-      prefillState[shortcut.page] = { ...shortcut.payload, ts: Date.now() };
+      const slot = shortcut.page === 'habits' ? shortcut.payload.field : shortcut.page === 'calendar' ? 'reminder' : shortcut.page;
+      if (!Object.hasOwn(prefillState, slot) || slot === 'kind') return false;
+      prefillState[slot] = { ...shortcut.payload, ts: Date.now() };
+      prefillState.kind = slot;
       if (shortcut.page === 'todo' && shortcut.payload.text) {
         goto('todo');
         showToast(`已为你带入「${shortcut.payload.text}」`);
@@ -2077,13 +2510,44 @@ export function useWorkbench() {
         showToast(`已累计专注学习 +${p.minutes} 分钟`);
         return true;
       }
+      case 'note': {
+        const title = String(p.title || '').trim();
+        if (!title) {
+          showToast('便签标题不能为空');
+          return false;
+        }
+        const savedId = saveNoteRecord({ title, body: String(p.body || '').trim() });
+        if (savedId) showToast(`已记录便签「${title}」`);
+        return Boolean(savedId);
+      }
       default:
         return false;
     }
   }
 
-  // 备份导入与导出
-  function exportBackupData() {
+  // 备份导入与导出（完整工作台 Bundle + 向下兼容旧版纯 state 备份；绝不包含 AI 密钥）
+  function sanitizeBlocksLayout(raw) {
+    const defaults = DEFAULT_BLOCKS.map(b => ({ ...b }));
+    if (!Array.isArray(raw)) return defaults;
+    const byId = new Map(defaults.map(b => [b.id, b]));
+    const ordered = [];
+    for (const item of raw) {
+      if (item && byId.has(item.id)) {
+        const base = byId.get(item.id);
+        const span = [4, 6, 8, 12].includes(Number(item.span)) ? Number(item.span) : base.span;
+        ordered.push({ ...base, span });
+        byId.delete(item.id);
+      }
+    }
+    if (byId.has('role-hub')) {
+      ordered.unshift(byId.get('role-hub'));
+      byId.delete('role-hub');
+    }
+    for (const rest of byId.values()) ordered.push(rest);
+    return ordered;
+  }
+
+  function exportBackupData({ full = false } = {}) {
     try {
       const raw = !store.canWrite;
       let json;
@@ -2096,15 +2560,26 @@ export function useWorkbench() {
           return false;
         }
       } else {
-        const compact = JSON.stringify(toRaw(state));
-        parseBackup(compact);
-        const pretty = JSON.stringify(toRaw(state), null, 2);
-        json = pretty.length <= MAX_BACKUP_CHARS ? pretty : compact;
+        const data = toRaw(state);
+        parseBackup(JSON.stringify(data));
+        if (full && extensions.blocked) {
+          showToast('扩展记录无法读取，请先单独导出主记录');
+          return false;
+        }
+        const backup = full ? {
+          format: 'lime-workbench-bundle', bundleVersion: 1, exportedAt: Date.now(),
+          state: data, extState: decodeExtensions(toRaw(extState)),
+          blocks: blocks.value.map(({ id, span }) => ({ id, span })), appearance: toRaw(appearance)
+        } : data;
+        const limit = full ? MAX_BUNDLE_CHARS : MAX_BACKUP_CHARS;
+        json = JSON.stringify(backup, null, 2);
+        if (json.length > limit) json = JSON.stringify(backup);
+        if (json.length > limit) throw new Error('备份超过容量上限');
       }
       const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `lime-workbench-${raw ? 'raw-' : ''}${todayKey()}.json`;
+      a.download = `lime-workbench-${raw ? 'raw-' : full ? 'bundle-' : ''}${todayKey()}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast(raw ? '原始记录已导出，可能需要修复或使用较新版本打开' : '工作台数据备份已导出');
@@ -2115,19 +2590,65 @@ export function useWorkbench() {
     }
   }
 
+  // Stage preferences before the paired database write. Restore only our own writes on
+  // failure: another tab may have already replaced either preference in the meantime.
+  function importBundle(bundle, previous) {
+    if (bundle.bundleVersion !== 1 || !Array.isArray(bundle.blocks) || !validateAppearance(bundle.appearance)) {
+      throw new Error('无效工作台备份');
+    }
+    const imported = parseBackup(JSON.stringify(bundle.state));
+    const ext = decodeExtensions(bundle.extState);
+    const layout = sanitizeBlocksLayout(bundle.blocks);
+    const prefs = { ...bundle.appearance, opacity: Math.max(0.45, bundle.appearance.opacity), motion: 'system' };
+    const encoded = JSON.stringify(layout.map(({ id, span }) => ({ id, span })));
+    let committed = false;
+    const staged = new Map();
+    try {
+      localStore.setItem(BLOCKS_LAYOUT_KEY, encoded);
+      staged.set(BLOCKS_LAYOUT_KEY, encoded);
+      if (!saveAppearance(prefs, localStore)) throw new Error('外观写入失败');
+      staged.set(APPEARANCE_STORAGE_KEY, localStore.getItem(APPEARANCE_STORAGE_KEY));
+      committed = persist(imported, ext, { replacement: true });
+    } catch {
+      showToast('看板布局或外观保存失败，未导入工作台记录');
+    } finally {
+      if (!committed) {
+        for (const [key, value] of staged) {
+          try {
+            if (localStore.getItem(key) !== value) continue;
+            if (previous.get(key) === null) localStore.removeItem(key);
+            else localStore.setItem(key, previous.get(key));
+          } catch { showToast('导入失败，部分偏好未能恢复，请刷新并核对'); }
+        }
+      }
+    }
+    if (!committed) return false;
+    blocks.value = layout;
+    Object.assign(appearance, prefs);
+    syncThemeDOM();
+    showToast('完整工作台备份已成功导入');
+    return true;
+  }
+
   async function importBackupFile(file) {
     if (!file) return false;
-    if (file.size > MAX_BACKUP_CHARS * 4) {
+    if (file.size > MAX_BUNDLE_CHARS * 4) {
       showToast('备份文件体积过大');
       return false;
     }
     const before = store.rawText();
     try {
-      const imported = parseBackup(await file.text());
-      if (before !== store.rawText()) {
+      const previous = new Map([EXT_STORAGE_KEY, BLOCKS_LAYOUT_KEY, APPEARANCE_STORAGE_KEY].map(key => [key, localStore.getItem(key)]));
+      const text = await file.text();
+      if (text.length > MAX_BUNDLE_CHARS) throw new Error('备份超过容量上限');
+      const parsed = JSON.parse(text);
+      const full = parsed?.format === 'lime-workbench-bundle';
+      if (before !== store.rawText() || (full && [...previous].some(([key, raw]) => localStore.getItem(key) !== raw))) {
         showToast('读取备份期间工作台数据已变更，请重新确认导入');
         return false;
       }
+      if (full) return importBundle(parsed, previous);
+      const imported = parseBackup(text);
       if (!persist(imported, null, { replacement: true })) return false;
       showToast('备份已成功导入');
       return true;
@@ -2253,11 +2774,16 @@ export function useWorkbench() {
     extState,
     appearance,
     storageBlocked,
+    storageReadOnly,
     replacementRevision,
     nowTick,
     nowDate,
     currentPage,
     todoFilter,
+    toolboxTarget,
+    openToolbox,
+    focusEntity,
+    openEntity,
     railCollapsed,
     mobileDrawerOpen,
     breakOpen,
@@ -2272,6 +2798,14 @@ export function useWorkbench() {
     isBlockVisible,
     toggleBlockVisible,
     resetBlocksLayout,
+    ROLE_IDS,
+    ROLE_PROFILES,
+    currentRole,
+    visibleNavPages,
+    applyRoleFrame,
+    dismissRolePrompt,
+    toggleShowAllModules,
+    importWebsitePresets,
     prefillState,
     consumePrefill,
     standupDraft,
@@ -2384,11 +2918,29 @@ export function useWorkbench() {
     setFocusDuration,
     linkTaskToFocus,
     setFocusIntentText,
+    getNoteMeta,
+    updateNoteMeta,
+    toggleNotePin,
     saveNoteRecord,
     removeNoteRecord,
+    getLinkMeta,
+    updateLinkMeta,
+    toggleLinkPin,
+    recordLinkVisit,
     saveLinkRecord,
     removeLinkRecord,
     moveLinkRecord,
+    projectsList,
+    addProject,
+    updateProject,
+    deleteProject,
+    addProjectMilestone,
+    editProjectMilestone,
+    toggleProjectMilestone,
+    deleteProjectMilestone,
+    pushMilestoneToTodo,
+    recordProjectPaymentToLedger,
+    seedRoleSampleProjects,
     handleAlert,
     addIntervalReminder,
     addCountdownTimer,

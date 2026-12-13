@@ -8,10 +8,40 @@ import {
   checkAgentConnection, listAgentModels, resetAgentConfig, sameAgentService
 } from '../../js/agent.js';
 import { useAIRequest } from '../lib/ai-request.js';
+import { getRolePresetLinks } from '../../js/roles.js';
 
 const wb = useWorkbench();
 
+const PAGE_NAMES = {
+  home: '今天',
+  todo: '任务',
+  projects: '项目',
+  study: '专注',
+  standup: '日报',
+  calendar: '日历',
+  bookmarks: '网址导航',
+  notes: '知识库',
+  toolbox: '工具箱',
+  ledger: '账本',
+  habits: '习惯',
+  sport: '运动',
+  weather: '天气',
+  me: '设置'
+};
+
+const roleOptions = computed(() => wb.ROLE_IDS.map(id => wb.ROLE_PROFILES[id]));
+const roleImportLinks = ref(true);
+
+function pickRoleInSettings(roleId) {
+  wb.applyRoleFrame(roleId, { applyLayout: true, seedLinks: roleImportLinks.value });
+}
+
+function importRoleWebsitesOnly() {
+  wb.importWebsitePresets(getRolePresetLinks(wb.currentRole.value.id));
+}
+
 const settingsSections = [
+  { id: 'settings-role', label: '角色' },
   { id: 'settings-identity', label: '形象' },
   { id: 'settings-appearance', label: '外观' },
   { id: 'settings-goals', label: '目标' },
@@ -207,6 +237,7 @@ function editShift(t) {
     breakStart: t.breakStart, breakEnd: t.breakEnd
   });
 }
+watch(wb.replacementRevision, resetShiftForm);
 function saveShiftTemplate() {
   const ok = editingShiftId.value
     ? wb.updateWorkTemplate(editingShiftId.value, { ...shift })
@@ -274,13 +305,23 @@ async function loadAgentModels() {
 }
 
 function clearAllAgent() {
-  if (!window.confirm('确定清除 AI 服务地址、模型、API Key、自定义人设和当前 AI 会话？此操作不可撤销。')) return;
   probe.cancel();
-  if (!resetAgentConfig()) { wb.showToast('清除失败：本机存储不可用'); return; }
-  Object.assign(agent, DEFAULT_AGENT);
-  discoveredModels.value = [];
-  agentStatus.value = localStatus;
-  wb.showToast('已清除全部 AI 配置与当前会话');
+  const revision = probe.revision.value;
+  wb.askConfirm({
+    title: '清除全部 AI 配置',
+    message: '确定清除 AI 服务地址、模型、API Key、自定义人设和当前 AI 会话？此操作不可撤销。',
+    confirmText: '确认清除',
+    danger: true,
+    onConfirm: () => {
+      if (revision !== probe.revision.value || !probe.sync()) return;
+      probe.cancel();
+      if (!resetAgentConfig()) { wb.showToast('清除失败：本机存储不可用'); return; }
+      Object.assign(agent, DEFAULT_AGENT);
+      discoveredModels.value = [];
+      agentStatus.value = localStatus;
+      wb.showToast('已清除全部 AI 配置与当前会话');
+    }
+  });
 }
 
 const COMMON_MODELS = ['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini', 'gpt-4o', 'claude-3-5-sonnet-latest', 'qwen-plus'];
@@ -374,7 +415,7 @@ function onImport(event) {
   if (!file) return;
   wb.askConfirm({
     title: '导入备份数据',
-    message: '导入将覆盖当前工作台的任务、账目、习惯和提醒。建议先导出备份，是否继续导入？',
+    message: '导入会替换任务、账目、习惯和提醒等主记录。完整备份还会替换项目、预算、日报归档、看板布局与外观等扩展数据。建议先导出备份，是否继续导入？',
     confirmText: '确认导入',
     danger: true,
     onConfirm: () => {
@@ -385,7 +426,7 @@ function onImport(event) {
 function clearData() {
   wb.askConfirm({
     title: '清空本机数据',
-    message: '将清空工作台记录、子步骤、周期规则、预算、日报草稿和归档，重置看板布局。保留外观偏好与 AI 配置。此操作不可撤销。',
+    message: '将清空工作台记录、项目、子步骤、周期规则、预算、日报草稿和归档，重置看板布局。保留外观偏好与 AI 配置。此操作不可撤销。',
     confirmText: '确认清空',
     danger: true,
     onConfirm: () => {
@@ -400,7 +441,7 @@ function clearData() {
     <header class="page-head">
       <div>
         <h1>设置与美化</h1>
-        <p class="sub">工作台形象、主题外观与本地数据。全部只保存在本机，随时可改。</p>
+        <p class="sub">个人形象、主题外观与本机数据管理。</p>
       </div>
     </header>
 
@@ -409,6 +450,64 @@ function clearData() {
         {{ item.label }}
       </button>
     </nav>
+
+    <!-- 职业身份与模块映射 -->
+    <section id="settings-role" class="panel glass rim">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">职业角色与工作区模块</h2>
+          <p class="tiny role-sub-hint">不同职业身份将自动适配侧栏模块组合、移动端底栏快捷入口、首页 KPI 排序与 Bento 看板结构。</p>
+        </div>
+        <span class="badge badge-brand">{{ wb.currentRole.value.name }}</span>
+      </div>
+
+      <div class="role-cards-grid">
+        <button
+          v-for="r in roleOptions"
+          :key="r.id"
+          type="button"
+          class="role-setting-card"
+          :class="{ 'is-active': wb.currentRole.value.id === r.id }"
+          :aria-pressed="wb.currentRole.value.id === r.id"
+          @click="pickRoleInSettings(r.id)"
+        >
+          <div class="role-card-top">
+            <img :src="asset(`assets/icons/${r.icon}.svg`)" alt="" />
+            <strong>{{ r.name }}</strong>
+            <span class="role-card-tag">{{ r.badge }}</span>
+          </div>
+          <p class="role-card-desc">{{ r.tagline }}</p>
+          <p class="role-card-modules">
+            映射模块：{{ r.navPages.filter(p => p !== 'me').map(p => PAGE_NAMES[p] || p).join(' · ') }}
+          </p>
+        </button>
+      </div>
+
+      <div class="role-settings-controls">
+        <label class="role-inline-check">
+          <input
+            type="checkbox"
+            class="checkbox"
+            :checked="wb.extState.showAllModules"
+            @change="wb.toggleShowAllModules()"
+          />
+          <span>侧栏始终显示全部 14 个模块（关闭时仅展示当前职业常用模块）</span>
+        </label>
+        <label class="role-inline-check">
+          <input v-model="roleImportLinks" type="checkbox" class="checkbox" />
+          <span>切换角色时同步导入该角色推荐的常用网站</span>
+        </label>
+      </div>
+
+      <div class="actions-row">
+        <button class="btn btn-soft btn-sm" type="button" @click="wb.resetBlocksLayout()">
+          <img :src="asset('assets/icons/rotate-ccw.svg')" alt="" />重新应用「{{ wb.currentRole.value.name }}」默认首页布局
+        </button>
+        <button class="btn btn-soft btn-sm" type="button" @click="importRoleWebsitesOnly">
+          <img :src="asset('assets/icons/arrow-up-right.svg')" alt="" />导入当前角色推荐网站
+        </button>
+      </div>
+    </section>
 
     <!-- 形象 -->
     <section id="settings-identity" class="panel glass rim">
@@ -450,8 +549,8 @@ function clearData() {
           <input v-model="identity.displayName" class="input" maxlength="80" placeholder="留空只显示通用问候" />
         </label>
         <label class="field">
-          <span>图片缺失时的文字 / 表情</span>
-          <input v-model="identity.avatar" class="input" maxlength="32" placeholder="如：我、青柠、一个表情" />
+          <span>图片缺失时的文字头像</span>
+          <input v-model="identity.avatar" class="input" maxlength="32" placeholder="如：我、青柠、LM" />
         </label>
       </div>
       <p class="tiny">图片优先，文字作回退。支持 PNG、JPEG、WebP，头像会自动压缩为 256px 并为本地保存。</p>
@@ -588,8 +687,8 @@ function clearData() {
 
       <div class="wallpaper-row">
         <div>
-          <p class="group-label" style="margin: 0 0 4px">桌面壁纸</p>
-          <p class="tiny" style="margin: 0">选择本地图片作为桌面背景，只保存在本机，记录备份不包含。</p>
+          <p class="group-label wallpaper-label">桌面壁纸</p>
+          <p class="tiny wallpaper-tiny">选择本地图片作为桌面背景。完整备份会包含壁纸，主记录备份不包含。</p>
         </div>
         <div class="wallpaper-actions">
           <label class="btn btn-soft btn-sm file-btn" tabindex="0" role="button" aria-label="选择壁纸" @keydown.enter.prevent="bgInput?.click()" @keydown.space.prevent="bgInput?.click()">
@@ -682,7 +781,7 @@ function clearData() {
         <span class="badge">{{ agentStatus }}</span>
       </div>
       <p class="tiny">
-        常见的任务、记账和生活记录由本地规则处理。连接 AI 后，也只有你明确点击发送按钮才会向服务商发送当前输入。
+        常见的任务、记账和生活记录由本地规则处理。启用 AI 后，发送消息、复合解析、任务拆解或日报润色会向所选服务商发送相关内容。
         API Key 以明文保存在本机浏览器存储中；这是实验连接，不适合生产密钥或敏感数据。
       </p>
       <div class="form-grid">
@@ -750,10 +849,14 @@ function clearData() {
     <!-- 数据 -->
     <section id="settings-data" class="panel glass rim">
       <div class="panel-head"><h2 class="panel-title">数据与备份</h2></div>
-      <p class="tiny">备份只包含本机工作台主记录，不包含子步骤、周期规则、预算、账单跳过状态、日报草稿与归档、看板布局、外观或 AI 配置和会话。</p>
+      <p v-if="wb.storageReadOnly.value" class="tiny">当前存储只读，仅可导出原始主记录。文件可能需要修复或使用较新版本打开。</p>
+      <p v-else class="tiny">主记录备份包含任务、账本、习惯和提醒等本机记录。完整备份还包含项目、子步骤、周期规则、预算、账单状态、日报归档、看板布局与外观偏好。两种备份均不包含日报草稿、AI 配置和会话。</p>
       <div class="actions-row">
+        <button v-if="!wb.storageReadOnly.value" class="btn btn-soft btn-sm" type="button" @click="wb.exportBackupData({ full: true })">
+          <img :src="asset('assets/icons/download.svg')" alt="" />导出完整备份
+        </button>
         <button class="btn btn-soft btn-sm" type="button" @click="wb.exportBackupData()">
-          <img :src="asset('assets/icons/download.svg')" alt="" />导出备份
+          <img :src="asset('assets/icons/download.svg')" alt="" />{{ wb.storageReadOnly.value ? '导出原始主记录' : '仅导出主记录' }}
         </button>
         <label class="btn btn-soft btn-sm file-btn" tabindex="0" role="button" aria-label="导入备份" @keydown.enter.prevent="importFile?.click()" @keydown.space.prevent="importFile?.click()">
           <img :src="asset('assets/icons/upload.svg')" alt="" />导入备份
@@ -877,6 +980,9 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 .range:hover::-webkit-slider-thumb { transform: scale(1.12); }
 
 .wallpaper-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.wallpaper-label { margin: 0 0 4px; }
+.wallpaper-tiny { margin: 0; }
+.role-sub-hint { margin: 2px 0 0; }
 .wallpaper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
 .shift-section { display: grid; gap: 14px; margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
@@ -904,8 +1010,6 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 .ai-auto { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; font-size: var(--text-meta); color: var(--muted); line-height: 1.6; }
 .ai-auto .checkbox { margin-top: 2px; }
 .ai-auto code { font-size: 0.95em; color: var(--ink-soft); }
-.test-row { display: flex; gap: 8px; margin: 8px 0; }
-.test-row .input { flex: 1; min-width: 0; }
 .model-input-row { display: flex; gap: 8px; align-items: center; }
 .model-input-row .input { flex: 1; min-width: 0; }
 .discovered-models { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
@@ -919,16 +1023,49 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
   border-color: var(--brand); background: var(--brand-pale); color: var(--brand-deep); font-weight: 600;
 }
 
+.role-cards-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+}
+.role-setting-card {
+  display: flex; flex-direction: column; gap: 6px; text-align: left;
+  padding: 12px 14px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--surface-soft);
+  color: var(--ink);
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+.role-setting-card:hover { border-color: var(--line-strong); background: var(--surface); }
+.role-setting-card.is-active {
+  border-color: var(--brand); background: var(--brand-pale);
+}
+.role-card-top { display: flex; align-items: center; gap: 7px; }
+.role-card-top img { width: 16px; height: 16px; opacity: .8; }
+.role-card-top strong { font-size: var(--text-body); font-weight: 700; color: var(--ink); }
+.role-card-tag {
+  margin-left: auto; font-size: 11px; font-weight: 600; color: var(--muted);
+}
+.role-setting-card.is-active .role-card-tag { color: var(--brand-deep); }
+.role-card-desc { margin: 0; font-size: var(--text-meta); color: var(--ink-soft); line-height: 1.5; }
+.role-card-modules { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.role-settings-controls {
+  display: flex; flex-direction: column; gap: 8px;
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
+}
+.role-inline-check {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: var(--text-sm); color: var(--ink-soft); cursor: pointer;
+}
+
 @media (max-width: 1000px) {
+  .role-cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .identity-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .shift-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
+  .role-cards-grid { grid-template-columns: minmax(0, 1fr); }
   .shift-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .shift-row { align-items: flex-start; flex-direction: column; }
   .shift-date { width: 100%; }
   .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .identity-grid { grid-template-columns: minmax(0, 1fr); }
-  .test-row { flex-direction: column; }
 }
 </style>

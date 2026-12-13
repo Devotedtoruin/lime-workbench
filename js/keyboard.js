@@ -1,6 +1,6 @@
 const routes = {
-  t: 'todo', l: 'ledger', h: 'home', d: 'standup', c: 'calendar',
-  s: 'study', w: 'weather', m: 'me'
+  t: 'todo', p: 'projects', b: 'bookmarks', k: 'notes', u: 'toolbox', l: 'ledger',
+  h: 'home', d: 'standup', c: 'calendar', s: 'study', w: 'weather', m: 'me'
 };
 const shortcuts = { g: 'chord', '?': 'shortcuts', n: 'task', f: 'study', r: 'break', d: 'standup' };
 

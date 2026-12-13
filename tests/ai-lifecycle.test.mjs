@@ -16,7 +16,7 @@ async function component(path) {
   const { descriptor } = parse(await readFile(url, 'utf8'), { filename: path });
   const { content } = compileScript(descriptor, { id: path });
   const source = content.replace(/from ['"]([^'"]+)['"]/g, (_, specifier) => {
-    const target = specifier.endsWith('useWorkbench.js') ? jsUrl('export const useWorkbench = () => window.wb;')
+    const target = specifier.endsWith('useWorkbench.js') ? jsUrl(`export * from '${new URL(specifier, url).href}'; export const useWorkbench = () => window.wb;`)
       : specifier.endsWith('assets.js') ? jsUrl('export const asset = String;')
       : specifier.endsWith('.vue') ? jsUrl('export default {};')
       : specifier === 'vue' ? import.meta.resolve('vue') : new URL(specifier, url).href;
@@ -37,6 +37,7 @@ const models = { data: [{ id: 'available' }] };
 function fixture(t, initial = config) {
   const calls = [], actions = [], messages = [], apps = new Set();
   const wb = {
+    projectsList: ref([]), storageReadOnly: ref(false), storageBlocked: ref(false),
     state: reactive({ settings: {}, todos: [], notes: [], study: {} }),
     extState: reactive({ subtasks: {}, recurrence: {}, monthlyAnchors: {} }), todoFilter: ref('all'),
     getSubtasks: id => wb.extState.subtasks[id] || [],
@@ -139,6 +140,7 @@ test('stale probes cannot restore cleared settings, write to another key or clea
   assert.equal(s.agent.model, '');
   assert.equal(s.agentModelsBusy.value, true);
   s.clearAllAgent();
+  wb.confirm();
   calls[1].respond(models);
   await second;
   assert.deepEqual(s.discoveredModels.value, []);

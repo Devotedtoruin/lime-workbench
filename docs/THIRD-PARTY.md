@@ -10,7 +10,7 @@
 | `assets/icons/*.svg` 中公开清单列出的文件 | [Lucide Icons](https://lucide.dev/)，ISC；其中部分源自 Cole Bemis 的 Feather Icons，适用附带 MIT | [本地完整 ISC / Feather MIT 文本](licenses/LUCIDE-ISC.txt)随公开分发保留；[上游许可](https://github.com/lucide-icons/lucide/blob/main/LICENSE)。只使用 SVG，不集成 Lucide JS 包 |
 | `assets/brand.svg` | 本项目应用图标 / 标识 | 不属于 Lucide 目录或 Twemoji PNG |
 
-当前分发以 Vite 构建产物 `dist/` 为准；开发与生产都使用 `public/assets/` 中的静态素材，由 Vite 复制进 `dist/assets/`，构建不再将根目录素材同步回源码。
+开发环境直接读取根目录 `assets/`；生产构建将同一批图标和图片写入 `dist/assets/` 和离线预缓存清单，不再在 `public/` 下生成重复素材。
 
 ## 字体与用户图片
 
@@ -32,4 +32,4 @@
 
 Key 是 `localStorage` 明文，不是安全密钥托管。同 origin 页面 / 脚本、共享设备或不可信扩展可能访问，生产场景需另评估可信代理与权限控制。费用、数据政策、额度和 CORS 由所选提供方决定；取消或超时不能撤回已被接收的请求。
 
-保存连接不发请求。“测试连接”需另填临时 Key 并确认后才发固定短句，不附个人摘要、不执行动作。**本地合成 HTTP/CORS 验证不证明真实第三方账号、模型或公网 CORS 可用**；真实服务尚无通过结论，不使用用户保存 Key 取证。
+保存有效连接时默认使用当前配置读取 `/models`，可关闭自动读取。确认“测试连接”后，应用使用当前填写的参数发送固定短句，不附个人摘要、不执行动作。**本地合成 HTTP/CORS 验证不证明真实第三方账号、模型或公网 CORS 可用**。

@@ -12,7 +12,16 @@ npm start       # 开发服务 http://127.0.0.1:3000/
 
 ## 浏览器探测
 
-生产版回归：先执行 `npm run build`，再运行 `node tools/workbench-smoke.mjs`。默认使用 Windows 版 Edge，可用环境变量 `EDGE` 指定本机 Chromium 浏览器可执行文件路径。脚本在独立临时 profile 和随机本机端口下启动，首次打开首页后停止静态服务，检查十个页面的离线访问、长列表滚动和键盘操作；结束时清理该 profile，不用手动启动开发服务。
+### 生产版离线回归
+
+在仓库根目录运行，无需启动开发服务。默认使用 Windows 版 Edge；也可以在 PowerShell 中先设置 `$env:EDGE` 为本机 Chrome 或其他 Chromium 浏览器的可执行文件路径。
+
+```powershell
+npm run build
+node tools/workbench-smoke.mjs
+```
+
+脚本使用独立临时浏览器配置和随机本机端口。首次打开首页时应用默认职业视图，不导入网站；检查 Service Worker 已缓存页面脚本、样式和代表性图标后，停止静态服务并模拟断网，整个过程禁用 HTTP 缓存。随后逐页检查全部 14 个页面（含项目、网址、笔记和工具箱）能否离线加载，并验证职业选择保留、移动端横向溢出、80/81/240 行列表、键盘操作和焦点恢复。结束后清理临时配置，不接触日常浏览器记录。
 
 ### 开发版截图
 

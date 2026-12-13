@@ -11,6 +11,7 @@ const props = defineProps({
   maxHeight: { type: [String, Number], default: '620px' },
   tag: { type: String, default: 'div' },
   listClass: { type: String, default: '' },
+  rowClass: { type: Function, default: null },
   animName: { type: String, default: 'list-anim' }
 });
 
@@ -144,6 +145,7 @@ defineExpose({ scrollToIndex });
           :key="entry.key"
           :item="entry.item"
           :index="entry.index"
+          :row-class="rowClass?.(entry.item, entry.index)"
         />
       </component>
     </div>
@@ -155,6 +157,7 @@ defineExpose({ scrollToIndex });
       :key="keys[index]"
       :item="item"
       :index="index"
+      :row-class="rowClass?.(item, index)"
     />
   </TransitionGroup>
 </template>

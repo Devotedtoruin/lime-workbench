@@ -36,9 +36,13 @@ const page = loader => defineAsyncComponent({
 const views = {
   home: HomeView,
   todo: page(() => import('./views/TodoView.vue')),
+  projects: page(() => import('./views/ProjectsView.vue')),
   study: page(() => import('./views/StudyView.vue')),
   standup: page(() => import('./views/StandupView.vue')),
   calendar: page(() => import('./views/CalendarView.vue')),
+  bookmarks: page(() => import('./views/BookmarksView.vue')),
+  notes: page(() => import('./views/NotesView.vue')),
+  toolbox: page(() => import('./views/ToolboxView.vue')),
   ledger: page(() => import('./views/LedgerView.vue')),
   habits: page(() => import('./views/HabitsView.vue')),
   sport: page(() => import('./views/SportView.vue')),
@@ -250,6 +254,10 @@ onBeforeUnmount(() => {
         <div><dt><kbd>Ctrl</kbd><kbd>K</kbd></dt><dd>打开快捷命令 / 全局搜索</dd></div>
         <div><dt><kbd>N</kbd></dt><dd>快速新建任务</dd></div>
         <div><dt><kbd>G</kbd><span>+</span><kbd>T</kbd></dt><dd>跳转「计划待办」页面</dd></div>
+        <div><dt><kbd>G</kbd><span>+</span><kbd>P</kbd></dt><dd>跳转「项目与进度」页面</dd></div>
+        <div><dt><kbd>G</kbd><span>+</span><kbd>B</kbd></dt><dd>跳转「网址导航」页面</dd></div>
+        <div><dt><kbd>G</kbd><span>+</span><kbd>K</kbd></dt><dd>跳转「知识笔记库」页面</dd></div>
+        <div><dt><kbd>G</kbd><span>+</span><kbd>U</kbd></dt><dd>跳转「职业工具箱」页面</dd></div>
         <div><dt><kbd>G</kbd><span>+</span><kbd>L</kbd></dt><dd>跳转「账本」页面</dd></div>
         <div><dt><kbd>G</kbd><span>+</span><kbd>H</kbd></dt><dd>跳转「今天」首页看板</dd></div>
         <div><dt><kbd>G</kbd><span>+</span><kbd>D</kbd></dt><dd>跳转「工作日报」页面</dd></div>
@@ -265,7 +273,7 @@ onBeforeUnmount(() => {
 
   <div v-if="gChordActive" class="chord-indicator" role="status" aria-live="polite">
     <kbd>G</kbd>
-    <span>按 <kbd>T</kbd> 待办 · <kbd>L</kbd> 账本 · <kbd>H</kbd> 首页 · <kbd>D</kbd> 日报 · <kbd>C</kbd> 日历 · <kbd>S</kbd> 专注</span>
+    <span>按 <kbd>T</kbd> 待办 · <kbd>P</kbd> 项目 · <kbd>B</kbd> 网址 · <kbd>K</kbd> 笔记 · <kbd>U</kbd> 工具箱 · <kbd>L</kbd> 账本</span>
   </div>
 
   <div class="toast" :class="{ 'is-show': wb.toastVisible.value }" role="status" aria-live="polite">
@@ -319,7 +327,6 @@ onBeforeUnmount(() => {
 }
 .shell.is-readonly form,
 .shell.is-readonly .btn-primary,
-.shell.is-readonly .rail-quick,
 .shell.is-readonly .task-list,
 .shell.is-readonly .checkbox,
 .shell.is-readonly .focus-play,

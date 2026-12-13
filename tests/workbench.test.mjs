@@ -4,6 +4,8 @@ import { nextTick } from 'vue';
 import { defaultState, parseBackup } from '../js/state.js';
 import { STORAGE_KEY } from '../js/storage.js';
 import { EXT_STORAGE_KEY } from '../js/extension-store.js';
+import { APPEARANCE_STORAGE_KEY } from '../js/appearance.js';
+import { AGENT_STORAGE_KEY } from '../js/agent.js';
 
 // Exercise the real Vue singleton, persistence boundaries and handlers, not a parallel model.
 let instance = 0;
@@ -69,6 +71,110 @@ for (const main of ['  {"version":99, "custom": "原文"}\n', '{"todos": [', '']
     assert.equal(parseBackup(await downloads[1].text()).todos[0].text, '已恢复');
   });
 }
+
+test('full bundle restores projects, notes, role and task edges without AI data or stale undo', async t => {
+  const { wb, downloads, db, load } = await fixture(t);
+  db.set(AGENT_STORAGE_KEY, 'private-marker');
+  assert.ok(wb.applyRoleFrame('developer', { seedLinks: true }));
+  assert.ok(wb.state.links.length);
+  const task = wb.addTodo('月末', { date: '2027-01-31', recurrence: 'monthly' });
+  assert.ok(wb.toggleTodo(task.id));
+  const child = wb.extState.successors[task.id];
+  assert.ok(child);
+  const project = wb.addProject({ name: '合并', milestones: ['确认'] });
+  wb.saveNoteRecord({ title: '一' });
+  const id = wb.saveNoteRecord({ title: '二', folder: '归档', pinned: true });
+  assert.equal(wb.state.notes[1].id, id);
+  assert.ok(wb.exportBackupData({ full: true }));
+  const text = await downloads[0].text();
+  assert.doesNotMatch(text, /private-marker/);
+  assert.ok(wb.clearAllData());
+  assert.equal(wb.projectsList.value.length, 0);
+  wb.removeNoteRecord(wb.saveNoteRecord({ title: '旧' }));
+  const rev = wb.replacementRevision.value;
+  assert.ok(await wb.importBackupFile(downloads[0]));
+  assert.equal(wb.replacementRevision.value, rev + 1);
+  assert.equal(wb.undoVisible.value, false);
+  const restored = await load();
+  assert.equal(restored.currentRole.value.id, 'developer');
+  assert.equal(restored.projectsList.value[0].id, project.id);
+  assert.equal(restored.extState.successors[task.id], child);
+  assert.equal(restored.extState.monthlyAnchors[child], 31);
+  assert.deepEqual(restored.getNoteMeta(id), { folder: '归档', pinned: true });
+  assert.equal(restored.getNoteMeta(wb.state.notes[0].id).pinned, false);
+});
+
+test('bundle validation, storage failure and concurrent edits leave unrelated records intact', async t => {
+  const { wb, db, downloads, storage, events } = await fixture(t);
+  assert.ok(wb.exportBackupData({ full: true }));
+  const bundle = JSON.parse(await downloads[0].text());
+  wb.setMonthlyBudget(700);
+  wb.addTodo('保留');
+  const original = new Map(db);
+  for (const patch of [{ bundleVersion: 2 }, { extState: { version: 9 } }, { extState: { projects: [{}] } }, { appearance: {} }]) {
+    assert.equal(await wb.importBackupFile(new Blob([JSON.stringify({ ...bundle, ...patch })])), false);
+    assert.deepEqual(db, original);
+  }
+  for (const key of [APPEARANCE_STORAGE_KEY, EXT_STORAGE_KEY, STORAGE_KEY]) {
+    storage.fail = key;
+    assert.equal(await wb.importBackupFile(downloads[0]), false);
+    assert.deepEqual(db, original);
+    assert.equal(wb.monthlyBudget.value, 700);
+    assert.equal(wb.state.todos[0].text, '保留');
+  }
+  storage.fail = '';
+  const pending = wb.importBackupFile(downloads[0]);
+  db.set(EXT_STORAGE_KEY, JSON.stringify({ monthlyBudget: 800 }));
+  events.storage({ key: EXT_STORAGE_KEY });
+  assert.equal(await pending, false);
+  assert.equal(wb.monthlyBudget.value, 800);
+  assert.equal(db.get(STORAGE_KEY), original.get(STORAGE_KEY));
+});
+
+test('project payment and metadata writes roll back together; stale selections cannot pay twice', async t => {
+  const { wb, storage, disk, extensions } = await fixture(t);
+  const project = wb.addProject({ name: '订单', mode: 'client', amount: 41 });
+  for (const key of [STORAGE_KEY, EXT_STORAGE_KEY]) {
+    storage.fail = key;
+    assert.equal(wb.recordProjectPaymentToLedger(project), false);
+    assert.equal(wb.state.ledger.length, 0);
+    assert.equal(extensions().projects[0].paidRecorded, false);
+    assert.equal(wb.saveNoteRecord({ title: '拒绝', pinned: true }), false);
+    assert.equal(wb.saveLinkRecord({ title: '拒绝', url: 'example.org', category: '工作' }), false);
+    assert.deepEqual(extensions().noteMeta, {});
+    assert.deepEqual(extensions().linkMeta, {});
+  }
+  storage.fail = '';
+  assert.ok(wb.recordProjectPaymentToLedger(project));
+  assert.equal(wb.recordProjectPaymentToLedger(project), false);
+  assert.equal(disk().ledger.length, 1);
+  assert.equal(extensions().projects[0].paidRecorded, true);
+  wb.deleteProject(project.id);
+  wb.addProject({ name: '后来' });
+  wb.triggerUndo();
+  assert.deepEqual(extensions().projects.map(p => p.name), ['订单', '后来']);
+});
+
+test('existing 41-milestone projects round-trip without disabling the companion store', async t => {
+  const milestones = Array.from({ length: 41 }, (_, i) => ({ id: `ms-${i}`, text: `节点 ${i}`, done: i === 40 }));
+  const ext = JSON.stringify({ projects: [{ id: 'old', name: '旧项目', milestones }] });
+  const { wb, downloads, extensions } = await fixture(t, { ext });
+  assert.equal(wb.addProjectMilestone('old', '超额'), false);
+  assert.ok(wb.setMonthlyBudget(1200));
+  assert.ok(wb.exportBackupData({ full: true }));
+  assert.ok(wb.clearAllData());
+  assert.ok(await wb.importBackupFile(downloads[0]));
+  assert.deepEqual(extensions().projects[0].milestones, milestones);
+  assert.equal(wb.monthlyBudget.value, 1200);
+});
+
+test('dashboard reorders visible neighbors even with a hidden block between them', async t => {
+  const { wb, load } = await fixture(t);
+  const [first, hidden, last] = wb.visibleBlocks.value;
+  wb.toggleBlockVisible(hidden.id);
+  wb.moveBlock(first.id, 1);
+  assert.deepEqual((await load()).visibleBlocks.value.slice(0, 2).map(b => b.id), [last.id, first.id]);
+});
 
 test('storage access denial cannot produce a fake empty backup', async t => {
   const { wb, downloads } = await fixture(t, { denied: true });

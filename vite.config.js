@@ -30,8 +30,8 @@ const retireDevWorker = {
   }
 };
 
-// Vite already serves/copies public/assets. Keep the manifest next to its relative icons
-// and don't bundle a second hashed copy of the favicon from the source assets directory.
+// Vite serves /assets from the project root in dev. Emit the same paths in production
+// without duplicating the library under public/ or creating a second hashed favicon.
 function offlineShell() {
   return {
     name: 'lime-offline-shell',
@@ -47,7 +47,7 @@ function offlineShell() {
       // Vite rewrites dynamic preload dependencies in generateBundle. Hash the final bytes.
       order: 'post',
       handler(_, bundle) {
-        const { publicDir } = this.environment.config;
+        const { publicDir, root } = this.environment.config;
         const shell = bundle['index.html'];
         shell.source = shell.source.replace(/<link\s+rel="manifest"/g, '<link rel="manifest"');
         verifyThemeMeta(shell.source);
@@ -57,10 +57,14 @@ function offlineShell() {
             chunks[`./${file.fileName}`] = sha256(file.type === 'chunk' ? file.code : file.source);
           }
         }
-        const images = readdirSync(publicDir, { recursive: true })
-          .map(path => path.replaceAll('\\', '/'))
-          .filter(path => /^(?:assets\/)?(?:icons\/|img\/)?[\w-]+\.(?:svg|png)$/.test(path))
-          .sort().map(path => `./${path}`);
+        const images = readdirSync(publicDir).filter(path => /\.(svg|png)$/.test(path)).map(path => `./${path}`);
+        for (const path of readdirSync(resolve(root, 'assets'), { recursive: true })) {
+          if (!/\.(svg|png)$/.test(path)) continue;
+          const fileName = `assets/${path.replaceAll('\\', '/')}`;
+          this.emitFile({ type: 'asset', fileName, source: readFileSync(resolve(root, fileName)) });
+          images.push(`./${fileName}`);
+        }
+        images.sort();
         const manifest = { html: sha256(shell.source), chunks, images };
         const worker = readFileSync(resolve(publicDir, 'sw.js'), 'utf8');
         this.emitFile({ type: 'asset', fileName: 'sw.js',

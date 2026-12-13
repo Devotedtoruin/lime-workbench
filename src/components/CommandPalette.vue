@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useAIRequest } from '../lib/ai-request.js';
-import { useWorkbench } from '../composables/useWorkbench.js';
+import { useWorkbench, PAGE_LABELS } from '../composables/useWorkbench.js';
 import {
   understand, askLLM, normalizeAction, isLLMReady, resolveAgentEndpoint, looksLikeAssistantRequest,
   loadAgentSession, saveAgentSession, clearAgentSession, AGENT_SESSION_LIMIT
@@ -46,20 +46,19 @@ watch(request.config, () => {
 }, { flush: 'sync' });
 const suggestions = ['/help', '明天 15:00 提交周报', '午餐 32 元', '骑行 30 分钟', '开始专注 45 分钟', '便签：版本发布清单'];
 
+const llmReady = computed(() => isLLMReady(request.config.value));
 const slashHelp = computed(() => matchSlashHelp(input.value));
-const canSendAI = computed(() => props.open && needLLM.value && isLLMReady(request.config.value) && !slashHelp.value);
+const canSendAI = computed(() => props.open && needLLM.value && llmReady.value && !slashHelp.value);
 
 function applyExample(val) {
   input.value = val;
   nextTick(() => inputEl.value?.focus());
 }
 
-const SHORTCUT_PAGES = { sport: '运动', habits: '健康打卡', study: '专注', calendar: '日历与提醒', todo: '待办' };
-
 /** resolveLocalShortcut 产出的形状是 { kind: 'prefill' | 'navigate', page, payload }。 */
 function describeShortcut(sc) {
   if (!sc) return '';
-  const page = SHORTCUT_PAGES[sc.page] || sc.page;
+  const page = PAGE_LABELS[sc.page] || sc.page;
   if (sc.kind !== 'prefill') return `前往「${page}」页面`;
   const payload = sc.payload || {};
   if (sc.page === 'sport') return `打开运动并预填${payload.distance ? ` ${payload.distance} 公里` : '运动项目'} · 仍需补全时长`;
@@ -70,7 +69,10 @@ function describeShortcut(sc) {
 
 const results = computed(() => {
   if (slashHelp.value) return [];
-  return searchAll(input.value, wb.state, { today: wb.todayStr.value });
+  return searchAll(input.value, wb.state, {
+    today: wb.todayStr.value,
+    projects: wb.projectsList.value
+  });
 });
 const activeIndex = ref(0);
 const showResults = computed(() => results.value.length > 0);
@@ -84,7 +86,7 @@ function moveActive(delta) {
 }
 
 function openResult(item) {
-  wb.goto(item.page);
+  wb.openEntity(item);
   close();
 }
 
@@ -146,10 +148,14 @@ async function sendAI() {
   try {
     const res = await askLLM(question, request.config.value, includeSummary.value ? wb.state : null, { history, signal });
     if (!request.current(signal)) return;
-    const answer = res?.reply || 'AI 没有返回内容，本地规则与检索仍可正常使用。';
+    if (!res || res.error) {
+      reply.value = res?.reply || 'AI 请求失败，请检查接口配置与网络连接';
+      return;
+    }
+    const actions = (Array.isArray(res.actions) ? res.actions : []).map(normalizeAction).filter(Boolean);
+    const answer = res.reply?.trim() || (actions.length ? `已生成 ${actions.length} 项建议操作，请确认后执行` : 'AI 没有返回有效内容');
     reply.value = answer;
-    if (!res || res.error) return;
-    intents.value = res.actions.map(normalizeAction).filter(Boolean);
+    intents.value = actions;
     session.value.messages.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
     session.value.messages = session.value.messages.slice(-AGENT_SESSION_LIMIT);
     saveAgentSession(session.value);
@@ -307,10 +313,11 @@ function onKeydown(event) {
 
         <div class="command-foot">
           <span><kbd>↵</kbd> 确认 <kbd>↑↓</kbd> 选择结果 <kbd>Esc</kbd> 关闭</span>
-          <span class="command-session">
+          <span v-if="llmReady || sessionCount" class="command-session">
             AI 会话 #{{ session.id }} · {{ sessionCount }} 轮
             <button v-if="sessionCount || sending" type="button" class="session-reset" @click="resetSession">新会话</button>
           </span>
+          <span v-else class="command-session">本地语义与检索就绪</span>
         </div>
       </section>
     </div>
