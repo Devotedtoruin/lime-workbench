@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { CATEGORIES, categoryIcon } from '../../js/command.js';
@@ -35,16 +35,17 @@ function isCustomCategory(c) {
 function addCustomCat() {
   const name = customCatInput.value.trim();
   if (!name) return;
-  if (wb.addLedgerCategory(name)) {
+  const category = wb.addLedgerCategory(name);
+  if (category) {
     customCatInput.value = '';
     showCustomCatForm.value = false;
-    form.cat = `🏷 ${name}`;
+    form.cat = category;
   }
 }
 
 function removeCustomCat(c) {
   const clean = String(c).replace(/^🏷\s*/, '').trim();
-  wb.removeLedgerCategory(clean);
+  if (!wb.removeLedgerCategory(clean)) return;
   if (form.cat === c) form.cat = CATEGORIES[0];
   if (catFilter.value === c) catFilter.value = 'all';
 }
@@ -106,6 +107,12 @@ function catName(c) {
 
 /* ---------------- 固定账目与每月订阅模板 ---------------- */
 const templateDate = ref(wb.todayStr.value);
+const month = computed(() => wb.todayStr.value.slice(0, 7));
+const pendingIds = computed(() => new Set(wb.pendingMonthlyBills.value.map(bill => bill.id)));
+const monthlyDateValid = computed(() => templateDate.value.startsWith(`${month.value}-`));
+watch(wb.todayStr, (today, previous) => {
+  if (templateDate.value === previous) templateDate.value = today;
+});
 const showTemplateForm = ref(false);
 const editingTemplateId = ref(null);
 const templateForm = reactive({
@@ -129,6 +136,7 @@ function resetTemplateForm() {
   Object.assign(templateForm, { name: '', amount: '', type: 'expense', cat: CATEGORIES[0], note: '', frequency: 'monthly', dayOfMonth: 1, reminderDays: 3 });
   showTemplateForm.value = false;
 }
+watch(wb.replacementRevision, resetTemplateForm);
 function fillSubscriptionPreset(preset) {
   editingTemplateId.value = null;
   Object.assign(templateForm, {
@@ -152,16 +160,25 @@ function editTemplate(t) {
   showTemplateForm.value = true;
 }
 function saveTemplate() {
-  const ok = editingTemplateId.value
-    ? wb.updateLedgerTemplate(editingTemplateId.value, { ...templateForm })
+  const id = editingTemplateId.value;
+  const current = wb.state.settings.ledgerTemplates.find(t => t.id === id);
+  if (id != null && !current) return wb.showToast('模板已删除，请重新选择');
+  const ok = current
+    ? wb.updateLedgerTemplate(id, { ...templateForm, enabled: current.enabled })
     : wb.addLedgerTemplate({ ...templateForm });
   if (ok) resetTemplateForm();
 }
+function canConfirm(template) {
+  return pendingIds.value.has(template.id) && monthlyDateValid.value &&
+    (!template.nextDate || template.nextDate.startsWith(`${month.value}-`));
+}
 function useTemplate(template) {
   if (template.frequency === 'monthly') {
-    wb.confirmMonthlyBill(template.id, templateDate.value);
+    if (canConfirm(template)) wb.confirmMonthlyBill(template.id, templateDate.value);
     return;
   }
+  if (!wb.state.settings.ledgerTemplates.includes(template)) return;
+  if (!templateDate.value) return wb.showToast('请选择有效的记账日期');
   if (wb.applyLedgerTemplate(template, templateDate.value)) {
     wb.showToast(`已记入 ${templateDate.value}`);
   }
@@ -292,13 +309,14 @@ function useTemplate(template) {
           <div class="pending-bills-title">
             <span class="pending-dot" aria-hidden="true"></span>
             <strong>本月待确认固定账单（{{ wb.pendingMonthlyBills.value.length }} 笔）</strong>
-            <small>确认后将按所选记账日期正式计入当月账本流水</small>
+            <small>{{ monthlyDateValid ? '确认后将按所选记账日期正式计入当月账本流水' : '请先选择本月内的记账日期' }}</small>
           </div>
           <button
             v-if="wb.pendingMonthlyBills.value.length > 1"
             class="btn btn-primary btn-xs"
             type="button"
-            @click="wb.confirmAllMonthlyBills()"
+            :disabled="!monthlyDateValid"
+            @click="wb.confirmAllMonthlyBills(templateDate)"
           >
             全部确认入账
           </button>
@@ -314,7 +332,7 @@ function useTemplate(template) {
             </div>
             <div class="pending-bill-right">
               <strong class="pending-bill-amt numeric">{{ bill.type === 'income' ? '+' : '-' }}{{ money(bill.amount) }}</strong>
-              <button class="btn btn-primary btn-xs" type="button" @click="wb.confirmMonthlyBill(bill.id, templateDate)">
+              <button class="btn btn-primary btn-xs" type="button" :disabled="!canConfirm(bill)" @click="useTemplate(bill)">
                 确认入账
               </button>
               <button class="btn btn-ghost btn-xs" type="button" @click="wb.skipMonthlyBill(bill.id)">
@@ -328,7 +346,7 @@ function useTemplate(template) {
       <div class="template-tools">
         <label class="field template-date">
           <span>记账日期</span>
-          <input v-model="templateDate" class="input numeric" type="date" />
+          <input v-model="templateDate" class="input numeric" type="date" required />
         </label>
         <div class="preset-sub-chips">
           <span class="preset-sub-label">快速添加订阅模板：</span>
@@ -355,7 +373,7 @@ function useTemplate(template) {
             <strong>{{ r.name }}</strong>
             <small class="numeric">{{ r.nextDate }} · {{ money(r.amount) }} · 提前 {{ r.reminderDays }} 天提醒</small>
           </div>
-          <button class="btn btn-soft btn-sm" type="button" @click="useTemplate(r)">确认记入</button>
+          <button v-if="canConfirm(r)" class="btn btn-soft btn-sm" type="button" @click="useTemplate(r)">确认记入</button>
         </div>
       </div>
 
@@ -369,7 +387,7 @@ function useTemplate(template) {
             </div>
           </div>
           <div class="template-actions">
-            <button class="btn btn-primary btn-sm" type="button" @click="useTemplate(t)">
+            <button v-if="t.frequency !== 'monthly' || canConfirm(t)" class="btn btn-primary btn-sm" type="button" @click="useTemplate(t)">
               {{ t.frequency === 'monthly' ? '确认入账' : '记入' }}
             </button>
             <button v-if="t.frequency !== 'manual'" class="btn btn-text btn-sm" type="button" @click="wb.toggleLedgerTemplate(t.id)">
@@ -433,15 +451,16 @@ function useTemplate(template) {
       </div>
       <VirtualList
         v-else
+        :key="JSON.stringify([filter, catFilter, searchQuery])"
         :items="filtered"
         :item-height="60"
         :threshold="80"
-        :max-height="600"
+        max-height="600px"
         tag="ul"
         list-class="ledger-list"
       >
         <template #default="{ item: r, index }">
-          <li :data-vlist-index="index">
+          <li :data-vlist-index="index" :aria-posinset="index + 1" :aria-setsize="filtered.length">
             <span class="ledger-cat"><img :src="asset(`assets/icons/${categoryIcon(r.cat)}.svg`)" alt="" /></span>
             <div class="ledger-copy">
               <strong>{{ r.note }}</strong>
@@ -566,9 +585,9 @@ function useTemplate(template) {
 .list-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ledger-search { width: 170px; min-height: 36px; }
 .ledger-cat-select { width: auto; min-width: 118px; min-height: 36px; }
-.ledger-list-panel { padding: 0; }
+.ledger-list-panel { padding: 4px 0; }
 .list-empty { max-width: none; margin: 0; padding: 40px 24px; border-top: 1px solid var(--line); }
-:deep(.ledger-list) { list-style: none; margin: 0; padding: 4px 20px; position: relative; }
+:deep(.ledger-list) { list-style: none; margin: 0; padding: 0 20px; position: relative; }
 :deep(.ledger-list li) { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 :deep(.ledger-list li:last-child) { border-bottom: 0; }
 .ledger-cat { width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--line); }
@@ -615,7 +634,7 @@ function useTemplate(template) {
 @media (max-width: 640px) {
   .entry-form { grid-template-columns: minmax(0, 1fr); }
   .template-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  :deep(.ledger-list) { padding: 4px 14px; }
+  :deep(.ledger-list) { padding: 0 14px; }
   .ledger-search { flex: 1; }
   .pending-bill-card { flex-direction: column; align-items: flex-start; }
   .pending-bill-right { width: 100%; justify-content: flex-end; }

@@ -1,5 +1,5 @@
 // 天气响应式状态与控制层
-import { reactive, ref } from 'vue';
+import { reactive, ref, watch } from 'vue';
 import { createWeatherController } from '../../js/weather-ui.js';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from './useWorkbench.js';
@@ -7,12 +7,13 @@ import { useWorkbench } from './useWorkbench.js';
 let singleton = null;
 
 export function useWeather() {
-  if (singleton) return singleton;
-  const wb = useWorkbench();
+  return singleton ??= createWeatherState(useWorkbench());
+}
 
+export function createWeatherState(wb, services) {
   const busy = ref(false);
   const error = ref('');
-  const weatherData = reactive({
+  const emptyWeather = () => ({
     loaded: false,
     place: wb.state.settings.place || '定位城市',
     icon: asset('assets/icons/cloud-sun.svg'),
@@ -23,22 +24,24 @@ export function useWeather() {
     tips: [],
     days: []
   });
+  const weatherData = reactive(emptyWeather());
+  let rendered = null;
 
   function fmt(v, suffix = '') {
     return Number.isFinite(v) ? `${Math.round(v)}${suffix}` : '—';
   }
 
   const controller = createWeatherController({
+    services,
     getState: () => wb.state,
+    getRevision: () => wb.replacementRevision?.value,
     save: () => wb.save(),
-    toast: msg => {
-      if (msg !== '天气已更新') error.value = msg;
-      wb.showToast(msg);
-    },
+    toast: msg => wb.showToast(msg),
+    setError: msg => { error.value = msg; },
     setBusy: v => { busy.value = v; },
     renderWeather(w, place, tips) {
       const cur = w.current || {};
-      error.value = '';
+      rendered = { stamp: controller.locationStamp(), ...wb.state.settings.coord };
       weatherData.loaded = true;
       weatherData.place = place || wb.state.settings.place || '未知城市';
       weatherData.icon = asset(`assets/img/${cur.icon || 'sun'}.png`);
@@ -61,18 +64,29 @@ export function useWeather() {
     }
   });
 
-  // 启动时自动刷新已保存的城市天气
-  controller.refreshSaved();
+  // Only the saved location (or an explicit import/reset) matters, not unrelated tab writes.
+  // Vue batches place + coord changes. A successful local save has already rendered this stamp.
+  watch(controller.locationStamp, stamp => {
+    if (stamp === rendered?.stamp) return;
+    controller.invalidate();
+    const { place, coord } = wb.state.settings;
+    if (rendered && place && coord && rendered.lat === coord.lat && rendered.lon === coord.lon) {
+      // An import or rename may invalidate a search without making the forecast obsolete.
+      rendered.stamp = stamp;
+      weatherData.place = place;
+      return;
+    }
+    rendered = null;
+    Object.assign(weatherData, emptyWeather());
+    controller.refreshSaved();
+  }, { immediate: true });
 
-  singleton = {
+  return {
     busy,
     error,
     weatherData,
     locate: () => controller.locate(),
     searchCity: name => controller.city(name),
-    retry: () => (wb.state.settings.coord && wb.state.settings.place
-      ? controller.refreshSaved()
-      : controller.locate())
+    retry: controller.retry
   };
-  return singleton;
 }

@@ -71,22 +71,23 @@ export function createStateStore(storage, key = STORAGE_KEY) {
     return encoded;
   }
 
-  function persist(candidate, replacement) {
-    if (readError && !replacement) throw readError;
-    const encoded = encode(candidate);
+  function assertUnchanged(replacement = false) {
     const current = readSnapshot();
     const changed = current !== snapshot;
     if (changed) acceptSnapshot(current);
-    else {
-      const invalid = inspectSnapshot(current);
-      if (invalid) lock(invalid);
-    }
+    // An identical snapshot was inspected on read or strictly validated by encode().
     if (readError && !replacement) throw readError;
     if (changed) {
       const error = new Error('另一个页面更新了记录，已同步最新数据；请重新操作');
       error.code = 'STORAGE_CONFLICT';
       throw error;
     }
+  }
+
+  function persist(candidate, replacement) {
+    if (readError && !replacement) throw readError;
+    const encoded = encode(candidate);
+    assertUnchanged(replacement);
     // Quota/write failures leave snapshot and any read-only lock intact; a retry may succeed.
     storage.setItem(key, encoded);
     snapshot = encoded;
@@ -100,13 +101,16 @@ export function createStateStore(storage, key = STORAGE_KEY) {
     get canWrite() { return readError === null; },
     get blockedReason() { return readError?.message || ''; },
     rawText() { return snapshot; },
+    assertUnchanged() { assertUnchanged(); },
     write(candidate) { return persist(candidate, false); },
     // Intentional replacement only: the UI must obtain user confirmation for import/reset.
     // Validation, external-update checks and actual setItem success still precede unlocking.
     writeReplacement(candidate) { return persist(candidate, true); },
     rollback() { return parseStoredState(snapshot); },
-    refresh() {
-      acceptSnapshot(readSnapshot());
+    refresh({ onlyChanged = false } = {}) {
+      const current = readSnapshot();
+      if (onlyChanged && current === snapshot) return null;
+      acceptSnapshot(current);
       return parseStoredState(snapshot);
     }
   };

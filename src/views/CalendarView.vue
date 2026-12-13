@@ -13,6 +13,19 @@ const cursor = ref(new Date(wb.nowDate.value));
 const selectedDate = ref(wb.todayStr.value);
 
 const monthLabel = computed(() => `${cursor.value.getFullYear()}年${cursor.value.getMonth() + 1}月`);
+// Index the records once per data change, not once per cell or selection change.
+const taskDates = computed(() => {
+  const byDate = new Map();
+  for (const task of wb.state.todos) {
+    if (!task.date) continue;
+    if (!byDate.has(task.date)) byDate.set(task.date, []);
+    byDate.get(task.date).push(task);
+  }
+  return byDate;
+});
+const shiftDates = computed(() => new Map(wb.state.settings.workSchedule.map(s => [s.date, s])));
+const reminderDates = computed(() => new Set(wb.state.reminders
+  .filter(r => r.kind === 'once' && !r.completed).map(r => r.date)));
 const calendarCells = computed(() => {
   const y = cursor.value.getFullYear();
   const m = cursor.value.getMonth();
@@ -20,20 +33,15 @@ const calendarCells = computed(() => {
   const days = new Date(y, m + 1, 0).getDate();
   const cells = [];
   for (let i = 0; i < first; i++) cells.push({ empty: true, key: `pad-${i}` });
-  const schedules = wb.state.settings.workSchedule || [];
-  const reminders = wb.state.reminders || [];
   for (let d = 1; d <= days; d++) {
     const date = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    const count = wb.state.todos.filter(t => t.date === date).length;
-    const hasShift = schedules.some(s => s.date === date);
-    const hasReminder = reminders.some(r => r.kind === 'once' && r.date === date && !r.completed);
     cells.push({
       empty: false,
       day: d,
       date,
-      count,
-      hasShift,
-      hasReminder,
+      count: taskDates.value.get(date)?.length || 0,
+      hasShift: shiftDates.value.has(date),
+      hasReminder: reminderDates.value.has(date),
       today: date === wb.todayStr.value,
       selected: date === selectedDate.value,
       key: date
@@ -41,10 +49,8 @@ const calendarCells = computed(() => {
   }
   return cells;
 });
-const dayTasks = computed(() => wb.state.todos.filter(t => t.date === selectedDate.value));
-const selectedShift = computed(() =>
-  (wb.state.settings.workSchedule || []).find(s => s.date === selectedDate.value) || null
-);
+const dayTasks = computed(() => taskDates.value.get(selectedDate.value) || []);
+const selectedShift = computed(() => shiftDates.value.get(selectedDate.value) || null);
 const selectedLabel = computed(() => selectedDate.value === wb.todayStr.value ? '今天' : selectedDate.value);
 const review = computed(() => reviewFor(selectedDate.value, wb.state));
 const reviewTitle = computed(() => reviewHeadline(review.value));
@@ -83,8 +89,9 @@ function addSchedule() {
 const customInterval = reactive({ label: '', every: 45 });
 function addInterval() {
   const every = Number(customInterval.every);
-  wb.addIntervalReminder('custom', every, customInterval.label.trim() || `每 ${every} 分钟提醒`);
-  customInterval.label = '';
+  if (wb.addIntervalReminder('custom', every, customInterval.label.trim() || `每 ${every} 分钟提醒`)) {
+    customInterval.label = '';
+  }
 }
 
 /* 倒计时 */
@@ -101,8 +108,7 @@ function scheduleText(r) {
 }
 function toggleSound() {
   wb.state.soundOn = !wb.state.soundOn;
-  wb.save();
-  if (wb.state.soundOn) wb.showToast('提醒声已开启');
+  if (wb.save() && wb.state.soundOn) wb.showToast('提醒声已开启');
 }
 </script>
 

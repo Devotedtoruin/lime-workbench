@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 
@@ -30,28 +30,35 @@ function navigate(page) {
   wb.mobileDrawerOpen.value = false;
 }
 
-function onEscape(event) {
-  if (event.key === 'Escape' && wb.mobileDrawerOpen.value) wb.mobileDrawerOpen.value = false;
+const mobile = ref(false);
+let viewport;
+function syncViewport() {
+  mobile.value = viewport.matches;
+  if (!mobile.value) wb.mobileDrawerOpen.value = false;
 }
-onMounted(() => window.addEventListener('keydown', onEscape));
-onBeforeUnmount(() => window.removeEventListener('keydown', onEscape));
-watch(drawerOpen, open => {
-  if (open) requestAnimationFrame(() => document.querySelector('.rail-item')?.focus());
+onMounted(() => {
+  viewport = window.matchMedia('(max-width: 860px)');
+  syncViewport();
+  viewport.addEventListener('change', syncViewport);
 });
+onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
 </script>
 
 <template>
-  <button
+  <div
     v-if="drawerOpen"
     class="rail-backdrop"
-    type="button"
-    aria-label="关闭导航"
+    aria-hidden="true"
     @click="wb.mobileDrawerOpen.value = false"
   />
 
   <aside
+    id="workbench-rail"
     class="rail glass rim"
     :class="{ 'is-collapsed': wb.railCollapsed.value, 'is-mobile-open': drawerOpen }"
+    :role="drawerOpen ? 'dialog' : undefined"
+    :aria-modal="drawerOpen || undefined"
+    :inert="mobile && !drawerOpen"
     aria-label="主导航"
   >
     <!-- 品牌 -->

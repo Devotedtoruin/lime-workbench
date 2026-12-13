@@ -2,34 +2,55 @@
 import { autoWeather, geocode, fetchWeather, advice } from './weather.js';
 
 export function createWeatherController({ getState, save, renderWeather, toast = () => {}, setBusy = () => {},
+  setError = () => {}, getRevision = () => 0,
   services = { autoWeather, geocode, fetchWeather, advice } }) {
-  let revision = 0, active = null;
-  const locationStamp = () => JSON.stringify([getState().settings.place, getState().settings.coord]);
+  let active = null, failed = null;
+  function locationStamp() {
+    const { place, coord } = getState().settings;
+    return JSON.stringify([getRevision(), place, coord?.lat, coord?.lon]);
+  }
   function invalidate() {
-    revision++; active?.controller.abort(); active = null; setBusy(false);
+    active?.controller.abort();
+    active = failed = null;
+    setError('');
+    setBusy(false);
   }
   function begin(kind) {
-    const run = { kind, revision: ++revision, location: locationStamp(), controller: new AbortController() };
-    active?.controller.abort(); active = run; setBusy(true); return run;
+    active?.controller.abort();
+    active = { kind, location: locationStamp(), controller: new AbortController() };
+    failed = null;
+    setError('');
+    setBusy(true);
+    return active;
   }
-  const current = run => active === run && run.revision === revision && run.location === locationStamp() && !run.controller.signal.aborted;
+  const current = run => active === run && run.location === locationStamp() && !run.controller.signal.aborted;
   function finish(run) { if (active === run) { active = null; setBusy(false); } }
   async function request(kind, input) {
-    if (active && active.kind !== 'saved' && kind !== 'saved') return false;
-    const city = String(input || '').trim();
-    if (kind === 'city' && !city) { toast('请输入城市名称'); return false; }
+    if (active && (active.kind !== 'saved' || kind === 'saved')) return false;
+    if (kind === 'city' && !input) { toast('请输入城市名称'); return false; }
     const run = begin(kind), options = { signal: run.controller.signal };
+    // Keep the exact failed step in memory. A resolved place needs only a forecast on retry.
+    let place = kind === 'saved' || kind === 'forecast' ? input : null;
+    function fail(message) {
+      if (!current(run)) return false;
+      failed = { location: run.location, kind: place && kind !== 'saved' ? 'forecast' : kind, input: place || input };
+      setError(message);
+      if (kind !== 'saved') toast(message);
+      return false;
+    }
     try {
       let result;
       if (kind === 'auto') {
         result = await services.autoWeather({ ...getState().settings }, options);
         if (!current(run)) return false;
-        if (!result.ok) { toast(result.message || '未能更新天气，请手动搜索城市'); return false; }
+        if (!result.ok) {
+          if (result.coord) place = { ...result.coord, name: result.place };
+          return fail(result.message || '未能更新天气，请手动搜索城市');
+        }
       } else {
-        const settings = getState().settings;
-        const place = kind === 'saved' ? { ...settings.coord, name: settings.place } : await services.geocode(city);
+        if (kind === 'city') place = await services.geocode(input, options);
         if (!current(run)) return false;
-        if (!place) { toast('没有找到精确地点，请补充省份或国家'); return false; }
+        if (!place) return fail('没有找到精确地点，请补充省份或国家');
         const weather = await services.fetchWeather(place.lat, place.lon, 5, options);
         result = { weather, place: place.name, coord: { lat: place.lat, lon: place.lon } };
       }
@@ -42,17 +63,20 @@ export function createWeatherController({ getState, save, renderWeather, toast =
       if (kind !== 'saved') toast('天气已更新');
       return true;
     } catch (error) {
-      if (current(run) && kind !== 'saved' && error?.name !== 'AbortError') toast(error?.message || '天气查询失败，可以稍后重试');
-      return false;
+      return error?.name === 'AbortError' ? false : fail(error?.message || '天气查询失败，可以稍后重试');
     } finally { finish(run); }
   }
   return {
-    invalidate,
-    city: value => request('city', value),
+    invalidate, locationStamp,
+    city: value => request('city', String(value || '').trim()),
     locate: () => request('auto'),
+    retry() {
+      if (active || !failed || failed.location !== locationStamp()) return Promise.resolve(false);
+      return request(failed.kind, failed.input);
+    },
     refreshSaved() {
-      const settings = getState().settings;
-      return settings.coord && settings.place ? request('saved') : Promise.resolve(false);
+      const { place, coord } = getState().settings;
+      return coord && place ? request('saved', { ...coord, name: place }) : Promise.resolve(false);
     }
   };
 }

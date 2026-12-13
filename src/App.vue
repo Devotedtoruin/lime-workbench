@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { workbenchShortcut } from '../js/keyboard.js';
 import { useWorkbench } from './composables/useWorkbench.js';
 import SideRail from './components/SideRail.vue';
 import TopBar from './components/TopBar.vue';
@@ -10,15 +11,6 @@ import NotificationCenter from './components/NotificationCenter.vue';
 import MobileNav from './components/MobileNav.vue';
 import BreakOverlay from './components/BreakOverlay.vue';
 import HomeView from './views/HomeView.vue';
-import TodoView from './views/TodoView.vue';
-import StudyView from './views/StudyView.vue';
-import StandupView from './views/StandupView.vue';
-import CalendarView from './views/CalendarView.vue';
-import LedgerView from './views/LedgerView.vue';
-import HabitsView from './views/HabitsView.vue';
-import SportView from './views/SportView.vue';
-import WeatherView from './views/WeatherView.vue';
-import SettingsView from './views/SettingsView.vue';
 
 const wb = useWorkbench();
 // View Transitions already animate the page shell. Keep the CSS page-enter only as the
@@ -31,31 +23,32 @@ const notificationsOpen = ref(false);
 const shortcutsOpen = ref(false);
 const taskDialog = ref({ open: false, task: null });
 
+// The service worker precaches these chunks, including their styles, for offline navigation.
+const page = loader => defineAsyncComponent({
+  loader,
+  delay: 0,
+  loadingComponent: () => h('p', { role: 'status' }, '页面加载中…'),
+  errorComponent: () => h('div', { class: 'panel glass', role: 'alert' }, [
+    h('p', '页面资源暂时不可用，请检查网络后重试。'),
+    h('button', { type: 'button', class: 'btn btn-soft', onClick: () => location.reload() }, '重新加载')
+  ])
+});
 const views = {
   home: HomeView,
-  todo: TodoView,
-  study: StudyView,
-  standup: StandupView,
-  calendar: CalendarView,
-  ledger: LedgerView,
-  habits: HabitsView,
-  sport: SportView,
-  weather: WeatherView,
-  me: SettingsView
+  todo: page(() => import('./views/TodoView.vue')),
+  study: page(() => import('./views/StudyView.vue')),
+  standup: page(() => import('./views/StandupView.vue')),
+  calendar: page(() => import('./views/CalendarView.vue')),
+  ledger: page(() => import('./views/LedgerView.vue')),
+  habits: page(() => import('./views/HabitsView.vue')),
+  sport: page(() => import('./views/SportView.vue')),
+  weather: page(() => import('./views/WeatherView.vue')),
+  me: page(() => import('./views/SettingsView.vue'))
 };
 const currentView = computed(() => views[wb.currentPage.value] || HomeView);
 
 function openTask(task = null) {
   taskDialog.value = { open: true, task };
-}
-
-// The top bar has advertised "Ctrl K" since the rebuilt UI but nothing ever listened for it.
-// Bound here rather than in the palette so it works from every page, and ignored while a
-// dialog or a text field owns the keyboard.
-function isTyping(event) {
-  const target = event.target;
-  return target instanceof HTMLElement &&
-    (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 }
 
 const gChordActive = ref(false);
@@ -78,155 +71,126 @@ function armGChord() {
   }, 1100);
 }
 
-const G_CHORD_ROUTES = {
-  t: 'todo',
-  l: 'ledger',
-  h: 'home',
-  d: 'standup',
-  c: 'calendar',
-  s: 'study',
-  w: 'weather',
-  m: 'me'
-};
+// Teleports make DOM order unreliable: a confirmation can cover a dialog mounted on body.
+const layers = [
+  { id: 'confirm', selector: '.confirm-modal', open: () => wb.confirmState.open, close: wb.closeConfirm },
+  { id: 'break', selector: '.break-overlay', open: () => wb.breakOpen.value, close: () => { wb.breakOpen.value = false; } },
+  { id: 'shortcuts', selector: '.shortcuts', open: () => shortcutsOpen.value, close: () => { shortcutsOpen.value = false; } },
+  { id: 'notifications', selector: '.notif-modal', open: () => notificationsOpen.value, close: () => { notificationsOpen.value = false; } },
+  { id: 'ledger', selector: '.ledger-modal', open: () => wb.ledgerDialogOpen.value, close: wb.closeLedgerDialog },
+  { id: 'task', selector: '[aria-labelledby="task-dialog-title"]', open: () => taskDialog.value.open, close: () => { taskDialog.value.open = false; } },
+  { id: 'command', selector: '.command-overlay [role="dialog"]', open: () => commandOpen.value, close: () => { commandOpen.value = false; } },
+  { id: 'drawer', selector: '.rail.is-mobile-open', open: () => wb.mobileDrawerOpen.value, close: () => { wb.mobileDrawerOpen.value = false; } }
+];
+const layer = computed(() => layers.find(item => item.open()));
 
 function onKeydown(event) {
-  const typing = isTyping(event);
-  const mod = event.ctrlKey || event.metaKey;
-  if (mod && (event.key === 'k' || event.key === 'K') && !event.altKey) {
-    event.preventDefault();
-    clearGChord();
-    commandOpen.value = !commandOpen.value;
-    return;
-  }
-  if (event.key === 'Escape' && gChordActive.value) {
-    clearGChord();
-    return;
-  }
-  if (event.key === 'Escape' && wb.confirmState.open) {
-    event.preventDefault();
-    wb.closeConfirm();
-    return;
-  }
-  if (event.key === 'Escape' && shortcutsOpen.value) {
-    shortcutsOpen.value = false;
-    return;
-  }
-  if (typing || mod || event.altKey) return;
-  const modalOpen = commandOpen.value || notificationsOpen.value ||
-    taskDialog.value.open || wb.ledgerDialogOpen.value ||
-    wb.confirmState.open || shortcutsOpen.value || wb.breakOpen.value;
-  if (modalOpen) return;
-
-  const keyLower = String(event.key || '').toLowerCase();
-  if (gChordActive.value) {
-    clearGChord();
-    const targetPage = G_CHORD_ROUTES[keyLower];
-    if (targetPage) {
-      event.preventDefault();
-      wb.goto(targetPage);
-      return;
-    }
-  }
-
-  if (keyLower === 'g') {
-    event.preventDefault();
-    armGChord();
-    return;
-  }
-
-  if (event.key === '?') {
-    event.preventDefault();
-    shortcutsOpen.value = true;
-  } else if (keyLower === 'n') {
-    event.preventDefault();
-    openTask();
-  } else if (keyLower === 'f') {
-    event.preventDefault();
-    wb.goto('study');
-  } else if (keyLower === 'r') {
-    event.preventDefault();
-    wb.breakOpen.value = true;
-  } else if (keyLower === 'd') {
-    event.preventDefault();
-    wb.goto('standup');
+  const current = layer.value;
+  // Let the control handle its event first, but not the page's window-level listeners.
+  if (current) event.stopPropagation();
+  const action = workbenchShortcut(event, current?.id, gChordActive.value);
+  if (gChordActive.value && !event.repeat) clearGChord();
+  if (!action) return;
+  event.preventDefault();
+  switch (action) {
+    case 'dismiss': current.close(); break;
+    case 'cancel-chord': break;
+    case 'chord': armGChord(); break;
+    case 'command': commandOpen.value = !commandOpen.value; break;
+    case 'shortcuts': shortcutsOpen.value = true; break;
+    case 'task': openTask(); break;
+    case 'break': wb.breakOpen.value = true; break;
+    default: wb.goto(action);
   }
 }
 
-onMounted(() => document.addEventListener('keydown', onKeydown));
-onBeforeUnmount(() => {
-  clearGChord();
-  document.removeEventListener('keydown', onKeydown);
-});
-
-// One global modal focus guard: all app dialogs are role=dialog and rendered outside .shell.
-let dialogObserver = null;
-let lastDialog = null;
-let dialogOpener = null;
-function visibleDialogs() {
-  return [...document.querySelectorAll('[role="dialog"]')]
-    .filter(el => el instanceof HTMLElement && el.getClientRects().length > 0);
-}
 function dialogFocusables(root) {
   return [...root.querySelectorAll(
-    'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
-  )].filter(el => el instanceof HTMLElement && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
+    'a[href],button,input,select,textarea,[tabindex],[contenteditable="true"]'
+  )].filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') &&
+    el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
 }
-function onDialogKeydown(event) {
-  if (event.key !== 'Tab') return;
-  const dialog = visibleDialogs().at(-1);
+
+// Some touch browsers do not focus clicked buttons. Remember the actual trigger, even if
+// the target was an icon and the child component moves focus as soon as it renders.
+let clicked = null;
+let opener = null;
+const coveredFocus = new Map();
+function onClickCapture(event) {
+  clicked = event.target.closest?.('button,a[href],[role="button"],[tabindex]');
+}
+
+watch(layer, (next, previous) => {
+  const trigger = clicked?.isConnected ? clicked : document.activeElement;
+  clicked = null;
+  if (!next) return;
+  clearGChord();
+  if (!previous) opener = trigger;
+  else if (previous.open()) coveredFocus.set(previous, trigger);
+});
+
+watch(layer, (current, previous, onCleanup) => {
+  if (!current) {
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+    opener = null;
+    coveredFocus.clear();
+    return;
+  }
+  const dialog = document.querySelector(current.selector);
   if (!dialog) return;
+  if (previous?.open()) {
+    const covered = document.querySelector(previous.selector);
+    if (covered) {
+      covered.inert = true;
+      onCleanup(() => { covered.inert = false; });
+    }
+  }
+  const saved = coveredFocus.get(current);
+  coveredFocus.delete(current);
   const items = dialogFocusables(dialog);
-  if (!items.length) return;
-  const first = items[0];
-  const last = items.at(-1);
-  if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+  const target = items.includes(saved) ? saved :
+    items.find(el => el.matches('[autofocus],.rail-item,.command-row input')) || items[0];
+  target?.focus({ preventScroll: true });
+}, { flush: 'post' });
+
+function onDialogKeydown(event) {
+  clicked = null;
+  if (event.key !== 'Tab' || !layer.value || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  const dialog = document.querySelector(layer.value.selector);
+  if (!dialog) { event.preventDefault(); return; }
+  const items = dialogFocusables(dialog);
+  const boundary = event.shiftKey ? items[0] : items.at(-1);
+  if (!items.includes(document.activeElement) || document.activeElement === boundary) {
     event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
-    event.preventDefault();
-    first.focus();
+    (event.shiftKey ? items.at(-1) : items[0])?.focus();
   }
 }
+
 onMounted(() => {
+  document.addEventListener('click', onClickCapture, true);
   document.addEventListener('keydown', onDialogKeydown, true);
-  dialogObserver = new MutationObserver(() => {
-    const dialog = visibleDialogs().at(-1) || null;
-    if (dialog && !lastDialog) {
-      dialogOpener = document.activeElement;
-      document.querySelector('.shell')?.setAttribute('inert', '');
-      document.querySelector('.mobile-nav')?.setAttribute('inert', '');
-      setTimeout(() => {
-        const target = dialog.querySelector('input:not([disabled]),textarea:not([disabled]),select:not([disabled])') || dialogFocusables(dialog)[0];
-        target?.focus();
-      }, 40);
-    } else if (!dialog && lastDialog) {
-      document.querySelector('.shell')?.removeAttribute('inert');
-      document.querySelector('.mobile-nav')?.removeAttribute('inert');
-      if (dialogOpener instanceof HTMLElement) dialogOpener.focus();
-      dialogOpener = null;
-    }
-    lastDialog = dialog;
-  });
-  dialogObserver.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('keydown', onKeydown);
 });
 onBeforeUnmount(() => {
+  clearGChord();
+  document.removeEventListener('click', onClickCapture, true);
   document.removeEventListener('keydown', onDialogKeydown, true);
-  dialogObserver?.disconnect();
+  document.removeEventListener('keydown', onKeydown);
 });
 </script>
 
 <template>
   <div class="scene" aria-hidden="true"></div>
 
-  <div v-if="wb.storageBlocked.value" class="storage-banner" role="alert">
+  <div v-if="wb.storageBlocked.value" class="storage-banner" role="alert" :inert="!!layer">
     <span>本地存储不可写：修改不会保存。请先导出备份，再检查浏览器存储设置。</span>
     <button class="btn btn-soft btn-sm" type="button" @click="wb.exportBackupData()">导出备份</button>
   </div>
 
-  <div class="shell" :class="{ 'rail-collapsed': wb.railCollapsed.value, 'is-readonly': wb.storageBlocked.value }">
+  <div class="shell" :inert="!!layer && layer.id !== 'drawer'" :class="{ 'rail-collapsed': wb.railCollapsed.value, 'is-readonly': wb.storageBlocked.value }">
     <SideRail />
 
-    <div class="content-col">
+    <div class="content-col" :inert="layer?.id === 'drawer'">
       <TopBar
         @open-command="commandOpen = true"
         @open-notifications="notificationsOpen = true"
@@ -244,7 +208,7 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <MobileNav />
+  <MobileNav :inert="!!layer" />
   <BreakOverlay />
 
   <CommandPalette v-model:open="commandOpen" @new-task="openTask" />
@@ -256,7 +220,7 @@ onBeforeUnmount(() => {
   />
   <NotificationCenter v-model:open="notificationsOpen" />
 
-  <div v-if="wb.confirmState.open" class="overlay" @click.self="wb.closeConfirm()">
+  <div v-if="wb.confirmState.open" class="overlay confirm-overlay" @click.self="wb.closeConfirm()">
     <section class="modal glass rim confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
       <div class="modal-head">
         <h2 id="confirm-dialog-title">{{ wb.confirmState.title }}</h2>
@@ -307,7 +271,7 @@ onBeforeUnmount(() => {
   <div class="toast" :class="{ 'is-show': wb.toastVisible.value }" role="status" aria-live="polite">
     {{ wb.toastMessage.value }}
   </div>
-  <div class="undo-bar" :class="{ 'is-show': wb.undoVisible.value }" role="status" aria-live="polite">
+  <div class="undo-bar" :inert="!!layer || !wb.undoVisible.value" :class="{ 'is-show': wb.undoVisible.value }" role="status" aria-live="polite">
     <span>{{ wb.undoMessage.value }}</span>
     <button type="button" @click="wb.triggerUndo()">撤销</button>
   </div>
@@ -387,6 +351,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--brand); background: color-mix(in srgb, var(--surface) 94%, transparent);
   box-shadow: var(--shadow-md); font-size: var(--text-meta); color: var(--ink-soft);
 }
+.confirm-overlay { z-index: 122; }
 .confirm-modal { width: min(420px, 100%); padding: 20px 22px 18px; }
 .confirm-message { margin: 8px 0 18px; color: var(--ink-soft); font-size: var(--text-body); line-height: 1.6; }
 .btn-danger { background: var(--coral); border-color: var(--coral); color: #fff; }

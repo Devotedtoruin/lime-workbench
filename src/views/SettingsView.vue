@@ -3,7 +3,11 @@ import { computed, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { readLocalImage } from '../../js/media.js';
-import { DEFAULT_AGENT, loadAgentConfig, saveAgentConfig, validateAgentConfig, isLLMReady, checkAgentConnection, listAgentModels, resetAgentConfig, clearAgentSession } from '../../js/agent.js';
+import {
+  DEFAULT_AGENT, loadAgentConfig, saveAgentConfig, validateAgentConfig, isLLMReady,
+  checkAgentConnection, listAgentModels, resetAgentConfig, sameAgentService
+} from '../../js/agent.js';
+import { useAIRequest } from '../lib/ai-request.js';
 
 const wb = useWorkbench();
 
@@ -33,12 +37,10 @@ const hasIdentityDraft = computed(() =>
   Boolean(identity.displayName?.trim() || identity.avatar?.trim() || identity.avatarImage)
 );
 
-watch(() => wb.state.settings, s => {
-  identity.workspaceName = s.workspaceName || '';
-  identity.displayName = s.displayName || '';
-  identity.avatar = s.avatar || '';
-  identity.avatarImage = s.avatarImage || '';
-}, { deep: true });
+// Unrelated writes (including focus checkpoints from another tab) must not erase drafts.
+for (const key of Object.keys(identity)) {
+  watch(() => wb.state.settings[key], value => { identity[key] = value || ''; });
+}
 
 async function pickAvatar(event) {
   const file = event.target.files?.[0];
@@ -119,8 +121,7 @@ async function pickBackground(event) {
   bgBusy.value = true;
   try {
     const poster = await readLocalImage(file, { kind: 'background' });
-    wb.updateAppearance({ backgroundImage: poster, backgroundAssetId: '' });
-    wb.showToast('桌面壁纸已应用');
+    if (wb.updateAppearance({ backgroundImage: poster, backgroundAssetId: '' })) wb.showToast('桌面壁纸已应用');
   } catch (error) {
     wb.showToast(error.message || '壁纸处理失败');
   } finally {
@@ -128,8 +129,7 @@ async function pickBackground(event) {
   }
 }
 function removeBackground() {
-  wb.updateAppearance({ backgroundImage: '', backgroundAssetId: '' });
-  wb.showToast('壁纸已移除');
+  if (wb.updateAppearance({ backgroundImage: '', backgroundAssetId: '' })) wb.showToast('壁纸已移除');
 }
 
 /* ---------------- 工作与目标 ---------------- */
@@ -142,6 +142,9 @@ const work = reactive({
   stepGoal: wb.state.settings.stepGoal || 6000,
   breakMinutes: wb.breakMinutes?.value || 5
 });
+for (const key of Object.keys(work)) {
+  watch(() => key === 'breakMinutes' ? wb.breakMinutes.value : wb.state.settings[key], value => { work[key] = value; });
+}
 function saveWork() {
   const on = work.onTime, off = work.offTime;
   const breakStart = work.breakStart, breakEnd = work.breakEnd;
@@ -159,9 +162,8 @@ function saveWork() {
   if (!Number.isInteger(water) || water < 250 || water > 10000) { wb.showToast('饮水目标需为 250–10000 ml'); return; }
   if (!Number.isInteger(steps) || steps < 500 || steps > 50000) { wb.showToast('步数目标需为 500–50000'); return; }
   if (!Number.isInteger(bMins) || bMins < 1 || bMins > 120) { wb.showToast('默认休息时长需为 1–120 分钟'); return; }
-  Object.assign(wb.state.settings, { onTime: on, offTime: off, breakStart, breakEnd, waterGoal: water, stepGoal: steps });
-  wb.setBreakMinutes?.(bMins);
-  if (wb.save()) wb.showToast('工作与目标设置已保存');
+  const settings = { onTime: on, offTime: off, breakStart, breakEnd, waterGoal: water, stepGoal: steps };
+  if (wb.setBreakMinutes(bMins, settings)) wb.showToast('工作与目标设置已保存');
 }
 
 /* ---------------- 排班模板 ---------------- */
@@ -225,214 +227,140 @@ function applyTomorrow(template) {
 }
 
 /* ---------------- AI 连接 ---------------- */
-const savedAgent = loadAgentConfig();
-const agent = reactive({ ...savedAgent });
-const agentStatus = ref(isLLMReady(savedAgent) ? '已配置' : '本地模式（未启用 AI）');
-const agentTestKey = ref('');
-const agentTesting = ref(false);
-const agentModelsBusy = ref(false);
+const agent = reactive(loadAgentConfig());
+const localStatus = '本地模式（未启用 AI）';
+const agentStatus = ref(isLLMReady(agent) ? '已配置' : localStatus);
+const probe = useAIRequest(agent, wb.replacementRevision);
+const probeKind = ref('');
+const agentTesting = computed(() => probe.busy.value && probeKind.value === 'connection');
+const agentModelsBusy = computed(() => probe.busy.value && probeKind.value === 'models');
+const probeDisabled = computed(() => agent.provider === 'none' || probe.busy.value);
 const discoveredModels = ref([]);
 const agentModelsReply = ref('');
 const agentResult = ref('尚未验证；可先点击「探测可用模型」或「测试连接」验证接口。');
 
+watch(probe.config, (next, previous) => {
+  if (sameAgentService(next, previous)) return;
+  Object.assign(agent, next);
+  agentStatus.value = isLLMReady(next) ? '已配置' : localStatus;
+}, { flush: 'sync' });
+watch(probe.revision, () => {
+  agentModelsReply.value = '';
+  agentResult.value = '尚未验证；保存配置不等于连接成功。';
+}, { flush: 'sync' });
+watch(() => [agent.provider, agent.baseUrl, agent.apiKey], () => {
+  discoveredModels.value = [];
+}, { flush: 'sync' });
+
 /** 走 js/agent.js 的 listAgentModels（同源解析 + 统一错误文案），结果喂给下方的模型标签。 */
 async function loadAgentModels() {
-  if (agentModelsBusy.value) return;
-  const candidate = { ...agent, provider: inferProviderFromInput() };
-  const validation = validateAgentConfig({ ...candidate, apiKey: agentTestKey.value || agent.apiKey }, { requireKey: true });
+  if (probeDisabled.value || !probe.sync()) return;
+  const candidate = { ...agent };
+  const validation = validateAgentConfig(candidate, { requireKey: true });
   if (!validation.valid) { agentModelsReply.value = validation.reply; return; }
-  agentModelsBusy.value = true;
+  probeKind.value = 'models';
+  const signal = probe.start();
   agentModelsReply.value = '正在拉取模型…';
   try {
-    const result = await listAgentModels({ ...candidate, apiKey: agentTestKey.value || agent.apiKey });
+    const result = await listAgentModels(candidate, { signal });
+    if (!probe.current(signal)) return;
+    // A model list may be partial. Never replace an explicit model just because it's missing.
+    if (result.ok && result.models.length && !candidate.model.trim()) selectModelChip(result.models[0]);
     discoveredModels.value = (result.models || []).slice(0, 36);
     agentModelsReply.value = result.reply || (result.ok ? '已拉取模型。' : '拉取失败。');
-    if (result.ok && discoveredModels.value.length && !discoveredModels.value.includes(agent.model.trim())) {
-      if (agent.apiKey.trim()) selectModelChip(discoveredModels.value[0]);
-      else agent.model = discoveredModels.value[0];
-    }
   } finally {
-    agentModelsBusy.value = false;
+    probe.finish(signal);
   }
 }
 
 function clearAllAgent() {
   if (!window.confirm('确定清除 AI 服务地址、模型、API Key、自定义人设和当前 AI 会话？此操作不可撤销。')) return;
+  probe.cancel();
   if (!resetAgentConfig()) { wb.showToast('清除失败：本机存储不可用'); return; }
-  clearAgentSession();
-  Object.assign(agent, { ...DEFAULT_AGENT });
+  Object.assign(agent, DEFAULT_AGENT);
   discoveredModels.value = [];
-  agentModelsReply.value = '';
-  agentTestKey.value = '';
-  agentResult.value = '尚未验证；保存配置不等于连接成功。';
-  agentStatus.value = '本地模式（未启用 AI）';
+  agentStatus.value = localStatus;
   wb.showToast('已清除全部 AI 配置与当前会话');
 }
 
-watch(() => [agent.provider, agent.baseUrl, agent.apiKey], () => {
-  discoveredModels.value = [];
-  agentModelsReply.value = '';
-});
-
 const COMMON_MODELS = ['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini', 'gpt-4o', 'claude-3-5-sonnet-latest', 'qwen-plus'];
-
-function inferProviderFromInput() {
-  if (agent.provider !== 'none') return agent.provider;
-  const rawUrl = String(agent.baseUrl || '').trim().toLowerCase();
-  if (rawUrl.includes('deepseek.com')) return 'deepseek';
-  if (rawUrl.includes('openai.com')) return 'openai';
-  if (rawUrl) return 'custom';
-  if (String(agent.apiKey || '').trim()) {
-    return String(agent.model || '').toLowerCase().includes('deepseek') ? 'deepseek' : 'openai';
-  }
-  return 'none';
-}
-
-watch(() => [agent.baseUrl, agent.apiKey], ([url, key]) => {
-  if ((url && url.trim()) || (key && key.trim())) {
-    if (agent.provider === 'none') {
-      agent.provider = inferProviderFromInput();
-    }
-  }
-});
 
 watch(() => agent.provider, p => {
   if (p === 'deepseek' && !agent.model.trim()) agent.model = 'deepseek-chat';
   if (p === 'openai' && !agent.model.trim()) agent.model = 'gpt-4o-mini';
-});
+}, { flush: 'sync' });
 
 const agentEndpoint = computed(() => {
-  const candidate = { ...agent, provider: inferProviderFromInput() };
-  const v = validateAgentConfig(candidate);
+  const v = validateAgentConfig(agent);
   return v.valid && v.endpoint ? `目标接口：${v.endpoint} · 当前模型：${v.model}` : v.reply || '';
 });
 
+function persistAgent() {
+  if (!saveAgentConfig(agent)) { wb.showToast('保存失败：本机存储不可用'); return false; }
+  agentStatus.value = isLLMReady(agent) ? '已配置未验证' : localStatus;
+  return true;
+}
+
 function selectModelChip(m) {
+  if (!probe.sync()) return;
   agent.model = m;
-  if (agent.provider === 'none') {
-    agent.provider = inferProviderFromInput();
-  }
-  if (String(agent.apiKey || '').trim()) {
-    const candidate = { ...agent, provider: inferProviderFromInput() };
-    if (validateAgentConfig(candidate).valid) {
-      saveAgentConfig(candidate);
-      agentStatus.value = isLLMReady(loadAgentConfig()) ? '已配置' : '本地模式（未启用 AI）';
-    }
-  }
+  if (isLLMReady(agent)) persistAgent();
 }
 
 async function saveAgent() {
-  if (agent.provider === 'none' && (agent.apiKey.trim() || agent.baseUrl.trim())) {
-    agent.provider = inferProviderFromInput();
-  }
-  const validation = validateAgentConfig({ ...agent });
+  probe.cancel();
+  if (!probe.sync()) return;
+  const validation = validateAgentConfig(agent);
   if (!validation.valid) { wb.showToast('配置无效：' + validation.reply); return; }
-  if (!saveAgentConfig({ ...agent })) { wb.showToast('保存失败：本机存储不可用'); return; }
-  agentStatus.value = isLLMReady(loadAgentConfig()) ? '已配置未验证' : '本地模式（未启用 AI）';
-  if (!agent.autoModels || !isLLMReady(loadAgentConfig())) {
+  if (!persistAgent()) return;
+  if (!agent.autoModels || !isLLMReady(agent)) {
     wb.showToast(agent.provider === 'none' ? '已切换为本地规则模式' : 'AI 配置已保存在本机；未发送请求');
     return;
   }
-  wb.showToast(agent.provider === 'none' ? '已切换为本地规则模式' : 'AI 配置已保存；正在读取模型列表');
-  const previousModel = agent.model;
+  wb.showToast('AI 配置已保存；正在读取模型列表');
   await loadAgentModels();
-  // 只持久化自动选中的那一个模型，绝不覆盖用户手填的模型名。
-  if (!previousModel && agent.model) saveAgentConfig({ ...agent });
 }
 function clearAgentKey() {
+  probe.cancel();
   const next = { ...loadAgentConfig(), apiKey: '' };
-  if (!validateAgentConfig(next).valid) next.provider = 'none';
+  if (agent.provider === 'none' || !validateAgentConfig(next).valid) next.provider = 'none';
   if (!saveAgentConfig(next)) {
     wb.showToast('清除失败：本机存储不可用，Key 仍在');
     return;
   }
-  Object.assign(agent, loadAgentConfig());
-  agentStatus.value = '本地模式（未启用 AI）';
+  Object.assign(agent, next);
+  agentStatus.value = localStatus;
   wb.showToast('已清除保存的 API Key');
 }
-async function discoverModels() {
-  if (agentModelsBusy.value) return;
-  const activeKey = (agentTestKey.value || agent.apiKey || '').trim();
-  const rawBase = (agent.baseUrl || (agent.provider === 'deepseek' ? 'https://api.deepseek.com' : agent.provider === 'openai' ? 'https://api.openai.com/v1' : '')).trim()
-    .replace(/\/chat\/completions\/?$/i, '')
-    .replace(/\/models\/?$/i, '')
-    .replace(/\/+$/, '');
-  if (!rawBase) {
-    agentResult.value = '请先填写 Base URL（如 https://api.openai.com/v1）或选择服务商。';
-    return;
-  }
-  if (!activeKey) {
-    agentResult.value = '请先在 API Key 栏填入密钥后再探测模型。';
-    return;
-  }
-  const modelsUrl = /\/v\d+$/i.test(rawBase) ? `${rawBase}/models` : `${rawBase}/v1/models`;
-  agentModelsBusy.value = true;
-  agentResult.value = `正在探测 ${modelsUrl} 可用模型…`;
-  try {
-    const res = await fetch(modelsUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${activeKey}`,
-        Accept: 'application/json'
-      }
-    });
-    if (!res.ok) {
-      agentResult.value = `模型列表接口返回 HTTP ${res.status}（部分中转站不支持列出 /v1/models），请直接点击下方常用模型或手动输入模型名称后点击「保存配置」。`;
-      return;
-    }
-    const data = await res.json();
-    const rawList = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
-    const list = rawList.map(m => (typeof m === 'string' ? m : m?.id || m?.name)).filter(Boolean);
-    discoveredModels.value = list.slice(0, 36);
-    if (list.length) {
-      if (agent.provider === 'none') agent.provider = inferProviderFromInput();
-      if (!agent.model.trim() || !list.includes(agent.model.trim())) {
-        agent.model = list[0];
-      }
-      if (agent.apiKey.trim()) {
-        saveAgentConfig({ ...agent });
-        agentStatus.value = isLLMReady(loadAgentConfig()) ? '已配置' : '本地模式（未启用 AI）';
-      }
-      agentResult.value = `探测成功：发现 ${list.length} 个模型，当前已选用「${agent.model}」（点击模型标签可切换）。`;
-    } else {
-      agentResult.value = '接口响应成功但未返回模型数组，请点击下方常用模型或手动填写模型名。';
-    }
-  } catch {
-    agentResult.value = '无法拉取 /v1/models（可能被中转站禁用或跨域拦截），请直接点击下方常用模型或手动输入后点击「测试连接」。';
-  } finally {
-    agentModelsBusy.value = false;
-  }
-}
+
 function testAgent() {
-  if (agentTesting.value) return;
-  const activeKey = (agentTestKey.value || agent.apiKey || '').trim();
-  const nextProvider = inferProviderFromInput();
-  const config = { ...agent, provider: nextProvider === 'none' ? 'custom' : nextProvider, apiKey: activeKey, persona: DEFAULT_AGENT.persona };
+  if (probeDisabled.value || !probe.sync()) return;
+  const config = { ...agent };
   const v = validateAgentConfig(config, { requireKey: true });
   if (!v.valid) { agentResult.value = `未发送：${v.reply}`; return; }
+  const revision = probe.revision.value;
   wb.askConfirm({
     title: 'API 连接测试',
     message: `确认向 ${new URL(v.endpoint).origin}（模型：${v.model}）发送一次固定连通性测试请求？不会发送任何个人工作台数据。`,
     confirmText: '发送测试',
     danger: false,
     onConfirm: async () => {
-      agentTesting.value = true;
+      if (probe.busy.value || revision !== probe.revision.value || !probe.sync()) return;
+      probeKind.value = 'connection';
+      const signal = probe.start();
       agentResult.value = '正在测试连接（最多 10 秒）…';
       try {
-        const res = await checkAgentConnection(config, { timeoutMs: 10000 });
-        agentResult.value = res.reply;
+        const res = await checkAgentConnection(config, { timeoutMs: 10000, signal });
+        if (!probe.current(signal)) return;
         if (res.ok) {
-          agent.provider = config.provider;
           agent.model = v.model;
-          if (agent.apiKey.trim()) {
-            saveAgentConfig({ ...agent });
-          }
-          agentStatus.value = '连接正常';
+          if (persistAgent()) agentStatus.value = '连接正常';
         }
+        agentResult.value = res.reply;
       } catch {
-        agentResult.value = '连接测试未完成，请检查网络或服务设置。';
+        if (probe.current(signal)) agentResult.value = '连接测试未完成，请检查网络或服务设置。';
       } finally {
-        agentTesting.value = false;
+        probe.finish(signal);
       }
     }
   });
@@ -457,7 +385,7 @@ function onImport(event) {
 function clearData() {
   wb.askConfirm({
     title: '清空本机数据',
-    message: '确定清空工作台数据？包括待办、账本、便签和提醒（保留外观偏好与 AI 配置），此操作不可撤销。',
+    message: '将清空工作台记录、子步骤、周期规则、预算、日报草稿和归档，重置看板布局。保留外观偏好与 AI 配置。此操作不可撤销。',
     confirmText: '确认清空',
     danger: true,
     onConfirm: () => {
@@ -779,7 +707,7 @@ function clearData() {
           <span>模型名称</span>
           <div class="model-input-row">
             <input v-model="agent.model" class="input" maxlength="200" spellcheck="false" list="agent-model-options" placeholder="如 gpt-4o-mini / deepseek-chat" />
-            <button class="btn btn-soft btn-sm" type="button" :disabled="agentModelsBusy" @click="loadAgentModels">
+            <button class="btn btn-soft btn-sm" type="button" :disabled="probeDisabled" @click="loadAgentModels">
               {{ agentModelsBusy ? '探测中…' : '探测可用模型' }}
             </button>
           </div>
@@ -808,7 +736,7 @@ function clearData() {
       </label>
       <div class="actions-row">
         <button class="btn btn-primary" type="button" @click="saveAgent">保存配置</button>
-        <button class="btn btn-soft" type="button" :disabled="agentTesting" @click="testAgent">{{ agentTesting ? '测试中…' : '测试连接' }}</button>
+        <button class="btn btn-soft" type="button" :disabled="probeDisabled" @click="testAgent">{{ agentTesting ? '测试中…' : '测试连接' }}</button>
         <button class="btn btn-ghost btn-danger-text" type="button" @click="clearAgentKey">清除 API Key</button>
         <button class="btn btn-ghost btn-danger-text" type="button" @click="clearAllAgent">清除全部 AI 配置</button>
       </div>
@@ -822,7 +750,7 @@ function clearData() {
     <!-- 数据 -->
     <section id="settings-data" class="panel glass rim">
       <div class="panel-head"><h2 class="panel-title">数据与备份</h2></div>
-      <p class="tiny">当前数据保存在这个浏览器的本地存储。备份只包含工作台记录，不包含 AI Key 或外观偏好。</p>
+      <p class="tiny">备份只包含本机工作台主记录，不包含子步骤、周期规则、预算、账单跳过状态、日报草稿与归档、看板布局、外观或 AI 配置和会话。</p>
       <div class="actions-row">
         <button class="btn btn-soft btn-sm" type="button" @click="wb.exportBackupData()">
           <img :src="asset('assets/icons/download.svg')" alt="" />导出备份

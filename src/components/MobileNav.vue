@@ -33,6 +33,9 @@ const moreActive = computed(() => !items.some(item => item.id === wb.currentPage
       :class="{ 'is-active': moreActive }"
       type="button"
       aria-label="打开更多页面"
+      aria-haspopup="dialog"
+      aria-controls="workbench-rail"
+      :aria-expanded="wb.mobileDrawerOpen.value"
       @click="wb.mobileDrawerOpen.value = true"
     >
       <img :src="asset('assets/icons/sliders-horizontal.svg')" alt="" />

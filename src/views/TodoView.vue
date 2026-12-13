@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { breakdownSubtasksWithAI } from '../lib/ai-assist.js';
+import { useAIRequest } from '../lib/ai-request.js';
 import PriorityMatrix from '../components/PriorityMatrix.vue';
 import VirtualList from '../components/VirtualList.vue';
 
@@ -15,6 +16,7 @@ const viewMode = ref('list'); // 'list' | 'matrix'
 const expandedTaskIds = reactive(new Set());
 const inlineSubtaskInputs = reactive({});
 const aiBreakingTaskId = ref(null);
+const aiRequest = useAIRequest(() => wb.replacementRevision.value);
 const focusedTaskId = ref(null);
 const virtualListRef = ref(null);
 
@@ -56,14 +58,17 @@ const rows = computed(() => {
   });
 });
 
-watch(rows, list => {
-  if (!list.length) {
-    focusedTaskId.value = null;
-    return;
+watch(rows, (list, previous) => {
+  const id = focusedTaskId.value;
+  if (id == null) return;
+  const oldIndex = previous.findIndex(task => task.id === id);
+  let index = list.findIndex(task => task.id === id);
+  if (index < 0) {
+    index = Math.min(oldIndex, list.length - 1);
+    focusedTaskId.value = list[index]?.id ?? null;
   }
-  if (focusedTaskId.value && !list.some(t => t.id === focusedTaskId.value)) {
-    focusedTaskId.value = list[0]?.id ?? null;
-  }
+  // 完成、删除或跨过虚拟滚动阈值后，保留列表内键盘焦点，不抢表单焦点。
+  if (index >= 0 && document.activeElement?.matches('.task-list > li.is-focused')) focusRow(index);
 });
 
 const quickInput = ref(null);
@@ -88,7 +93,9 @@ function addQuick() {
 }
 
 function deferTask(task) {
-  if (wb.updateTodo(task.id, { date: tomorrowKey() })) wb.showToast('已推迟到明天');
+  const date = tomorrowKey();
+  if (task.date === date) return wb.showToast('任务原本就排在明天');
+  if (wb.updateTodo(task.id, { date })) wb.showToast('已推迟到明天');
 }
 function label(task) {
   if (!task.date) return '随时';
@@ -110,45 +117,65 @@ function submitInlineSubtask(taskId) {
 }
 
 async function runInlineAiBreakdown(task) {
-  if (!task?.id || aiBreakingTaskId.value) return;
-  aiBreakingTaskId.value = task.id;
+  if (!task?.id || aiBreakingTaskId.value != null) return;
+  const { id, text, tag } = task;
+  if (wb.getSubtasks(id).length >= 20) return wb.showToast('单个任务最多添加 20 项子步骤');
+  const signal = aiRequest.start();
+  aiBreakingTaskId.value = id;
   try {
-    const res = await breakdownSubtasksWithAI(task.text, task.tag);
+    const res = await breakdownSubtasksWithAI(text, tag, { signal });
+    if (!aiRequest.current(signal)) return;
+    const current = wb.state.todos.find(item => item.id === id);
+    if (current !== task || current.text !== text || current.tag !== tag) return;
     if (!res.ok) {
       wb.showToast(res.error || '未能生成有效步骤');
       return;
     }
-    const existing = new Set(wb.getSubtasks(task.id).map(s => s.text.trim()));
-    let added = 0;
-    for (const step of res.steps) {
-      if (existing.has(step)) continue;
-      if (wb.addSubtask(task.id, step)) {
-        existing.add(step);
-        added++;
-      }
+    const steps = wb.getSubtasks(id);
+    const existing = new Set(steps.map(s => s.text.trim()));
+    const additions = [];
+    for (const raw of res.steps) {
+      if (steps.length + additions.length >= 20) break;
+      const step = raw.trim().slice(0, 120);
+      if (!step || existing.has(step)) continue;
+      existing.add(step);
+      additions.push({ text: step, done: false });
     }
-    expandedTaskIds.add(task.id);
+    if (!additions.length) {
+      wb.showToast(steps.length >= 20 ? '单个任务最多添加 20 项子步骤' : '没有新的子步骤可添加');
+      return;
+    }
+    if (!wb.setSubtasks(id, [...steps, ...additions])) return;
+    expandedTaskIds.add(id);
     wb.showToast(
       res.mode === 'llm'
-        ? `已拆解并添加 ${added} 项子步骤`
-        : `已按本地模板生成 ${added} 项子步骤`
+        ? `已拆解并添加 ${additions.length} 项子步骤`
+        : `已按本地模板生成 ${additions.length} 项子步骤`
     );
   } finally {
+    aiRequest.finish(signal);
     aiBreakingTaskId.value = null;
   }
 }
 
 /* ---------------- 任务列表上下键焦点巡航 ---------------- */
-function isEditableTarget(el) {
-  return el instanceof HTMLElement &&
-    (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+function keyboardBlocked() {
+  return wb.mobileDrawerOpen.value || document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]');
+}
+
+async function focusRow(index) {
+  const id = rows.value[index].id;
+  focusedTaskId.value = id;
+  const row = await virtualListRef.value?.scrollToIndex(index);
+  if (row && focusedTaskId.value === id && !keyboardBlocked()) row.focus({ preventScroll: true });
 }
 
 function onTaskListKeydown(event) {
   if (viewMode.value !== 'list' || !rows.value.length) return;
-  if (document.querySelector('[role="dialog"]')) return;
-  if (isEditableTarget(event.target)) return;
-  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (event.ctrlKey || event.metaKey || event.altKey || keyboardBlocked()) return;
+  const target = event.target;
+  if (target instanceof Element && (target.isContentEditable || target.closest('form, input, textarea, select, [role="textbox"]'))) return;
 
   const list = rows.value;
   const currentIdx = list.findIndex(t => t.id === focusedTaskId.value);
@@ -156,22 +183,20 @@ function onTaskListKeydown(event) {
   if (event.key === 'ArrowDown' || event.key === 'j' || event.key === 'J') {
     event.preventDefault();
     const nextIdx = currentIdx < 0 ? 0 : Math.min(list.length - 1, currentIdx + 1);
-    focusedTaskId.value = list[nextIdx].id;
-    virtualListRef.value?.scrollToIndex(nextIdx);
+    focusRow(nextIdx);
     return;
   }
   if (event.key === 'ArrowUp' || event.key === 'k' || event.key === 'K') {
     event.preventDefault();
     const prevIdx = currentIdx <= 0 ? 0 : currentIdx - 1;
-    focusedTaskId.value = list[prevIdx].id;
-    virtualListRef.value?.scrollToIndex(prevIdx);
+    focusRow(prevIdx);
     return;
   }
 
-  if (currentIdx < 0) return;
+  if (currentIdx < 0 || event.repeat || (target instanceof Element && target.closest('button, a[href], [role="button"]'))) return;
   const activeTask = list[currentIdx];
 
-  if (event.key === ' ' && !(event.target instanceof HTMLButtonElement)) {
+  if (event.key === ' ') {
     event.preventDefault();
     wb.toggleTodo(activeTask.id);
   } else if (event.key === 'e' || event.key === 'E') {
@@ -179,10 +204,7 @@ function onTaskListKeydown(event) {
     emit('new-task', activeTask);
   } else if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
-    const nextCandidate = list[currentIdx + 1]?.id ?? list[currentIdx - 1]?.id ?? null;
-    if (wb.deleteTodo(activeTask.id)) {
-      focusedTaskId.value = nextCandidate;
-    }
+    wb.deleteTodo(activeTask.id);
   }
 }
 
@@ -292,18 +314,23 @@ onBeforeUnmount(() => {
 
         <VirtualList
           v-else
+          :key="wb.todoFilter.value"
           ref="virtualListRef"
           :items="rows"
           :item-height="66"
           :threshold="80"
-          :max-height="600"
+          max-height="600px"
           tag="ul"
           list-class="task-list"
         >
           <template #default="{ item: task, index }">
             <li
               :data-vlist-index="index"
+              :aria-posinset="index + 1"
+              :aria-setsize="rows.length"
+              tabindex="-1"
               :class="{ done: task.done, 'is-focused': focusedTaskId === task.id }"
+              @focus="focusedTaskId = task.id"
               @click="focusedTaskId = task.id"
             >
               <div class="task-main-row">
@@ -332,7 +359,7 @@ onBeforeUnmount(() => {
                     <button
                       type="button"
                       class="subtask-ai-btn"
-                      :disabled="aiBreakingTaskId === task.id"
+                      :disabled="aiBreakingTaskId != null"
                       title="将该任务自动拆解为可执行子步骤"
                       @click.stop="runInlineAiBreakdown(task)"
                     >
@@ -501,7 +528,7 @@ onBeforeUnmount(() => {
   display: flex; align-items: center; gap: 8px; font-size: var(--text-sm);
 }
 .inline-subtask-list li.done span { text-decoration: line-through; color: var(--muted); }
-.inline-subtask-list li span { flex: 1; min-width: 0; }
+.inline-subtask-list li span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .inline-subtask-form { display: flex; gap: 6px; }
 .inline-subtask-input { flex: 1; min-height: 32px; padding: 4px 9px; font-size: var(--text-sm); }
 

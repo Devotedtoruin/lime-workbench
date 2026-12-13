@@ -1,8 +1,9 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { STANDUP_POLISH_STYLES, polishStandupWithAI } from '../lib/ai-assist.js';
+import { useAIRequest } from '../lib/ai-request.js';
 
 const wb = useWorkbench();
 const copied = ref(false);
@@ -10,7 +11,6 @@ const range = ref('today');
 const formatMode = ref('markdown'); // 'markdown' | 'plain'
 const previewMode = ref('rendered'); // 'rendered' | 'source'
 const polishStyle = ref('report'); // 'report' | 'concise' | 'review'
-const aiPolishing = ref(false);
 const aiPolishedPreview = ref(null);
 const lastPolishBackup = ref(null);
 
@@ -19,31 +19,34 @@ const dayKey = date => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
+const today = computed(() => new Date(`${wb.todayStr.value}T00:00:00`));
 const weekStart = computed(() => {
-  const d = new Date(wb.nowDate.value);
+  const d = new Date(today.value);
   d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  d.setHours(0, 0, 0, 0);
   return d;
 });
 
-const since = computed(() =>
-  range.value === 'week' ? weekStart.value : new Date(`${wb.todayStr.value}T00:00:00`)
-);
-
-const done = computed(() => wb.state.todos
-  .filter(t => t.done && t.completedAt && new Date(t.completedAt) >= since.value)
-  .slice(0, 16));
-
+// Keep previews and outbound AI context bounded without undercounting the report totals.
+const completed = computed(() => {
+  const start = (range.value === 'week' ? weekStart.value : today.value).getTime();
+  const end = new Date(today.value);
+  end.setDate(end.getDate() + 1);
+  const until = end.getTime();
+  return wb.state.todos.filter(t => t.done && t.completedAt >= start && t.completedAt < until);
+});
+const doneCount = computed(() => completed.value.length);
+const doingCount = computed(() => wb.openTodayTasks.value.length);
+const done = computed(() => completed.value.slice(0, 16));
 const doing = computed(() => wb.openTodayTasks.value.slice(0, 12));
+const doneLabel = computed(() => doneCount.value > done.value.length ? `（列出前 ${done.value.length} 项）` : '');
+const doingLabel = computed(() => doingCount.value > doing.value.length ? `（列出前 ${doing.value.length} 项）` : '');
 const notes = computed(() => wb.state.notes.slice(0, 6));
 
 const focus = computed(() => {
   if (range.value === 'today') return wb.studyTodayMinutes.value;
   let seconds = 0;
-  for (let i = 0; i < 7; i += 1) {
-    const d = new Date(wb.nowDate.value);
-    d.setDate(d.getDate() - i);
-    seconds += wb.state.study[dayKey(d)] || 0;
+  for (const d = new Date(weekStart.value); d <= today.value; d.setDate(d.getDate() + 1)) {
+    seconds += wb.studySecondsOn(dayKey(d));
   }
   return Math.floor(seconds / 60);
 });
@@ -54,22 +57,37 @@ const reportTitle = computed(() =>
     : `工作日报 · ${wb.todayStr.value}`
 );
 
+const polishRequest = useAIRequest(
+  range, polishStyle, wb.replacementRevision, wb.todayStr, focus, doneCount, doingCount,
+  () => wb.standupDraft.highlights, () => wb.standupDraft.blockers,
+  () => JSON.stringify([
+    done.value.map(t => [t.text, t.tag]), doing.value.map(t => [t.text, t.tag, t.time]), notes.value.map(n => n.title)
+  ])
+);
+const aiPolishing = polishRequest.busy;
+watch(polishRequest.revision, () => { aiPolishedPreview.value = null; }, { flush: 'sync' });
+watch(wb.replacementRevision, () => { lastPolishBackup.value = null; }, { flush: 'sync' });
+
 async function runAiPolish(styleId = polishStyle.value) {
   if (aiPolishing.value) return;
   polishStyle.value = styleId;
-  aiPolishing.value = true;
+  aiPolishedPreview.value = null;
+  const signal = polishRequest.start();
   try {
     const res = await polishStandupWithAI({
+      signal,
       style: styleId,
       range: range.value,
       doneTasks: done.value,
       doingTasks: doing.value,
+      doneCount: doneCount.value,
+      doingCount: doingCount.value,
       focusMinutes: focus.value,
       notes: notes.value,
       currentHighlights: wb.standupDraft.highlights,
       currentBlockers: wb.standupDraft.blockers
     });
-    if (res.ok) {
+    if (polishRequest.current(signal) && res.ok) {
       aiPolishedPreview.value = res;
       wb.showToast(
         res.mode === 'llm'
@@ -78,18 +96,19 @@ async function runAiPolish(styleId = polishStyle.value) {
       );
     }
   } finally {
-    aiPolishing.value = false;
+    polishRequest.finish(signal);
   }
 }
 
 function applyAiPolish() {
-  if (!aiPolishedPreview.value) return;
+  if (!aiPolishedPreview.value || !polishRequest.sync()) return;
+  const { highlights, blockers } = aiPolishedPreview.value;
   lastPolishBackup.value = {
     highlights: wb.standupDraft.highlights,
     blockers: wb.standupDraft.blockers
   };
-  wb.standupDraft.highlights = aiPolishedPreview.value.highlights;
-  wb.standupDraft.blockers = aiPolishedPreview.value.blockers;
+  wb.standupDraft.highlights = highlights;
+  wb.standupDraft.blockers = blockers;
   aiPolishedPreview.value = null;
   wb.showToast('已替换至日报草稿，可随时撤销');
 }
@@ -106,9 +125,9 @@ const markdownSummary = computed(() => {
   const lines = [];
   lines.push(`# ${reportTitle.value}`);
   lines.push('');
-  lines.push(`> **专注时长**：${focus.value} 分钟 ｜ **已完成**：${done.value.length} 项 ｜ **进行中**：${doing.value.length} 项`);
+  lines.push(`> **专注时长**：${focus.value} 分钟 ｜ **已完成**：${doneCount.value} 项 ｜ **进行中**：${doingCount.value} 项`);
   lines.push('');
-  lines.push(`## 一、${range.value === 'week' ? '本周已完成事项' : '今日已完成事项'}`);
+  lines.push(`## 一、${range.value === 'week' ? '本周已完成事项' : '今日已完成事项'}${doneLabel.value}`);
   if (done.value.length) {
     for (const t of done.value) {
       const tag = t.tag ? ` \`${t.tag}\`` : '';
@@ -119,7 +138,7 @@ const markdownSummary = computed(() => {
   }
 
   lines.push('');
-  lines.push('## 二、进行中与后续计划');
+  lines.push(`## 二、进行中与后续计划${doingLabel.value}`);
   if (doing.value.length) {
     for (const t of doing.value) {
       const due = t.time ? ` (${t.time})` : '';
@@ -165,12 +184,12 @@ const markdownSummary = computed(() => {
 const plainSummary = computed(() => {
   const lines = [];
   lines.push(`【${reportTitle.value}】`);
-  lines.push(`概览：专注 ${focus.value} 分钟 · 已完成 ${done.value.length} 项 · 进行中 ${doing.value.length} 项`);
+  lines.push(`概览：专注 ${focus.value} 分钟 · 已完成 ${doneCount.value} 项 · 进行中 ${doingCount.value} 项`);
   lines.push('');
-  lines.push(range.value === 'week' ? '【本周已完成】' : '【今日已完成】');
+  lines.push((range.value === 'week' ? '【本周已完成】' : '【今日已完成】') + doneLabel.value);
   lines.push(done.value.length ? done.value.map((t, i) => `${i + 1}. ${t.text}`).join('\n') : '- 暂无已完成事项');
   lines.push('');
-  lines.push('【进行中与计划】');
+  lines.push('【进行中与计划】' + doingLabel.value);
   lines.push(doing.value.length ? doing.value.map((t, i) => `${i + 1}. ${t.text}${t.time ? ` (${t.time})` : ''}`).join('\n') : '- 暂无进行中事项');
   if (wb.standupDraft.highlights.trim()) {
     lines.push('');
@@ -194,7 +213,7 @@ const activeOutput = computed(() =>
 
 async function copyReport(forceMarkdown = false) {
   const text = forceMarkdown ? markdownSummary.value : activeOutput.value;
-  await wb.copyText(text);
+  if (!await wb.copyText(text)) { copied.value = false; return; }
   copied.value = true;
   wb.showToast(`${range.value === 'week' ? '周报' : '日报'}（${forceMarkdown || formatMode.value === 'markdown' ? 'Markdown' : '纯文本'}）已复制到剪贴板`);
   setTimeout(() => { copied.value = false; }, 1800);
@@ -227,15 +246,14 @@ function saveToArchive() {
     range: range.value,
     title: reportTitle.value,
     markdown: markdownSummary.value,
-    doneCount: done.value.length,
-    doingCount: doing.value.length,
+    doneCount: doneCount.value,
+    doingCount: doingCount.value,
     focusMinutes: focus.value
   });
 }
 
 async function copyArchived(item) {
-  await wb.copyText(item.markdown);
-  wb.showToast(`已复制归档：${item.title}`);
+  if (await wb.copyText(item.markdown)) wb.showToast(`已复制归档：${item.title}`);
 }
 
 function downloadArchived(item) {
@@ -272,11 +290,11 @@ function downloadArchived(item) {
     <section class="standup-stats" aria-label="关键指标概览">
       <div class="stat-card panel glass rim">
         <span>已完成事项</span>
-        <strong class="numeric">{{ done.length }}<em>项</em></strong>
+        <strong class="numeric">{{ doneCount }}<em>项</em></strong>
       </div>
       <div class="stat-card panel glass rim">
         <span>进行中事项</span>
-        <strong class="numeric">{{ doing.length }}<em>项</em></strong>
+        <strong class="numeric">{{ doingCount }}<em>项</em></strong>
       </div>
       <div class="stat-card panel glass rim">
         <span>累计专注时长</span>
@@ -389,8 +407,8 @@ function downloadArchived(item) {
 
         <div class="flow-group">
           <div class="flow-group-head">
-            <p class="flow-label"><i class="flow-dot done"></i>已完成事项</p>
-            <span class="badge numeric">{{ done.length }}</span>
+            <p class="flow-label"><i class="flow-dot done"></i>已完成事项{{ doneLabel }}</p>
+            <span class="badge numeric">{{ doneCount }}</span>
           </div>
           <TransitionGroup v-if="done.length" name="list-anim" tag="ul" class="flow-list">
             <li v-for="t in done" :key="t.id">
@@ -404,8 +422,8 @@ function downloadArchived(item) {
 
         <div class="flow-group">
           <div class="flow-group-head">
-            <p class="flow-label"><i class="flow-dot doing"></i>进行中事项</p>
-            <span class="badge numeric">{{ doing.length }}</span>
+            <p class="flow-label"><i class="flow-dot doing"></i>进行中事项{{ doingLabel }}</p>
+            <span class="badge numeric">{{ doingCount }}</span>
           </div>
           <TransitionGroup v-if="doing.length" name="list-anim" tag="ul" class="flow-list">
             <li v-for="(t, idx) in doing" :key="t.id">
@@ -467,14 +485,14 @@ function downloadArchived(item) {
             <p class="md-quote">
               <span>专注时长：<strong class="numeric">{{ focus }}</strong> 分钟</span>
               <span aria-hidden="true">·</span>
-              <span>已完成：<strong class="numeric">{{ done.length }}</strong> 项</span>
+              <span>已完成：<strong class="numeric">{{ doneCount }}</strong> 项</span>
               <span aria-hidden="true">·</span>
-              <span>进行中：<strong class="numeric">{{ doing.length }}</strong> 项</span>
+              <span>进行中：<strong class="numeric">{{ doingCount }}</strong> 项</span>
             </p>
           </header>
 
           <section class="md-section">
-            <h4>一、{{ range === 'week' ? '本周已完成事项' : '今日已完成事项' }}</h4>
+            <h4>一、{{ range === 'week' ? '本周已完成事项' : '今日已完成事项' }}{{ doneLabel }}</h4>
             <ul v-if="done.length" class="md-task-list">
               <li v-for="t in done" :key="t.id" class="is-done">
                 <span class="md-box checked" aria-hidden="true">✓</span>
@@ -486,7 +504,7 @@ function downloadArchived(item) {
           </section>
 
           <section class="md-section">
-            <h4>二、进行中与后续计划</h4>
+            <h4>二、进行中与后续计划{{ doingLabel }}</h4>
             <ul v-if="doing.length" class="md-task-list">
               <li v-for="t in doing" :key="t.id">
                 <span class="md-box" aria-hidden="true"></span>

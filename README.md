@@ -39,7 +39,7 @@
 
 ```bash
 npm install
-npm start        # 启动本地开发服务器
+npm start        # 启动本地开发服务器，http://127.0.0.1:3000
 ```
 
 请注意保持使用同一访问源（Origin），`localhost` 与 `127.0.0.1` 的浏览器本地存储相互独立；开发环境下默认不注册 Service Worker。
@@ -50,7 +50,7 @@ npm start        # 启动本地开发服务器
 npm test         # Node Test Runner：业务 / 边界 / 设计系统 / CSP 测试
 npm run build    # 编译生产环境静态产物至 dist/（构建后自动写入 CSP）
 npm run preview  # 预览生产构建，http://127.0.0.1:4173
-npm run gen:meta # 重写 index.html 及已有 dist/index.html 的 CSP 与首帧主题引导脚本
+npm run gen:meta # 仅在需要时更新源码入口的 CSP 与主题引导脚本，然后重新构建
 ```
 
 生产部署仅需发布 `dist/` 目录。代码推送至 `master` 后，由 GitHub Actions 自动执行测试、构建与 GitHub Pages 部署；这条流程独立于博客源码构建与成品仓库发布。
@@ -69,8 +69,8 @@ src/
   styles/                base.css（设计系统令牌）、glass.css（表面材质与微动效）
 js/                      可独立测试的业务模块：状态校验、本地存储、命令解析、主题色、提醒、专注、账单、天气与 AI 等
 tests/                   Node.js 单元测试套件（覆盖业务规则、边界条件与设计系统约束）
-assets/                  矢量图标与视觉素材
-public/                  PWA 清单、Service Worker 与应用图标
+assets/                  原始素材
+public/                  PWA 清单、Service Worker、运行时图标与视觉素材
 tools/                   构建检查与辅助脚本（含 CSP/主题元数据生成）
 src-tauri/               Tauri 2 原生工程配置（构建与发布未验证）
 docs/                    使用指南、发布流程与第三方许可声明
@@ -81,7 +81,7 @@ docs/                    使用指南、发布流程与第三方许可声明
 - **纯本地存储**：默认无服务端账号与云端同步，结构化数据存储于 `localStorage`，头像与自定义壁纸作为压缩后的本地图片保存（不上传）。
 - **数据备份**：清理浏览器站点数据或更换设备前，可通过「设置 → 数据与备份」导出主状态 JSON；导入会覆盖主状态记录。该导出不是整站备份，不含 AI 配置与会话、外观与看板布局、日报草稿，以及扩展存储中的子任务、周期规则、预算和日报归档。
 - **可选联网**：天气使用 Open-Meteo / Nominatim，支持手动搜索与主动定位；已保存城市与坐标时，启动会刷新天气，定位本身由用户触发。AI 对话、连接测试与手动模型探测会请求配置的 API；保存有效 AI 配置后默认读取 `/models`，可在设置中关闭。CSP 的 `connect-src` 放行同源、任意 HTTPS 地址与 HTTP 本地回环地址，并非按服务商域名限定。
-- **离线范围**：生产版通过 Service Worker 缓存应用外壳及已加载的同源资源，完成首次在线加载与缓存后可离线使用本地功能；天气与远端 AI 请求不纳入离线缓存。
+- **离线范围**：生产版在首次联网安装 Service Worker 成功后可离线访问各页面的本地功能，包括之前未打开的页面。天气与远端 AI 请求不缓存。更新会等旧标签页全部关闭后激活，避免切换页面时缺少旧版本文件。
 - **CSP**：[index.html](index.html) 与构建后的 `dist/index.html` 使用 `Content-Security-Policy` meta，允许同源脚本与带 nonce 的引导脚本，关闭 `object-src`、`frame-src` 和 `form-action`。`frame-src` 限制本页嵌入子框架，不限制外站嵌入本页；防嵌套所需的 `frame-ancestors` 只在 HTTP 响应头中生效，当前 meta 不提供这项保护。
 - **AI Key 是明文**：保存在 `localStorage`，同源脚本与共享设备可读，不要填入生产凭据；可随时在设置里一键清除。
 

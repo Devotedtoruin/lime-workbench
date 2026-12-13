@@ -1,41 +1,20 @@
-// gen-theme-meta.mjs — 把 CSP 与首帧主题引导写回 HTML。
-//
-// 为什么需要这一步：生产构建没有任何 CSP，任何同 origin 的注入都能直接读 localStorage
-// 里的 AI Key。因此文档外壳加一层 CSP：
-//   - script-src 使用每次构建生成的 nonce + 入口 <script> 的 sha256 哈希。
-//   - style-src 使用 'unsafe-inline'，因为脚本里大量 `el.style.x=` 在严格 CSP 下需要它
-//     （在现代访问策略中它的行为近似 nonce：带 nonce 的样式表仍然只能由可信脚本插入）。
-//     样式注入读不到 Key，所以这是可接受的取舍，而不是安全边界。
-//   - 真正的边界是 connect-src / frame-ancestors / object-src / base-uri / form-action。
-//
-// 用法：
-//   node tools/gen-theme-meta.mjs          # 写入 index.html 与（若存在）dist/index.html
-//   node tools/gen-theme-meta.mjs --check  # 只校验一致性
+// Vite 只调用内存中的生成与校验函数。显式运行 npm run gen:meta 才会重写源码入口；
+// 产物与离线清单必须一起构建，不能事后单独改写 dist/index.html。
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { THEME_COLORS } from '../js/theme.js';
 
-const ROOT = process.cwd();
-const FILES = [
-  { path: 'index.html', script: /<script type="module" src="src\/main\.js"><\/script>/ },
-  { path: 'dist/index.html', script: /<script type="module" crossorigin src="\.\/assets\/[^"]+?\.js"><\/script>/ }
-];
 const MARK = '<!-- lime:csp -->';
-const NONCE = randomBytes(16).toString('base64url');
-
-const sha256 = text => `sha256-${createHash('sha256').update(text, 'utf8').digest('base64')}`;
+export const sha256 = bytes => `sha256-${createHash('sha256').update(bytes).digest('base64')}`;
 
 /** 内联引导脚本：首帧前定主题，避免浅色闪白；并把 nonce 交给运行期样式节点。 */
 export const bootScript = nonce => `!function(){try{var m=${JSON.stringify(THEME_COLORS)},t=localStorage.getItem('lime-appearance-v2'),v=t?JSON.parse(t).theme:'system',d=v==='dark'||(v==='system'&&matchMedia('(prefers-color-scheme:dark)').matches),a=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<a.length;i++)a[i].content=m[d?'dark':'light'];window.__limeCspNonce=${JSON.stringify(nonce)};var s=document.createElement('style');s.setAttribute('nonce',${JSON.stringify(nonce)});s.textContent='html{color-scheme:'+(d?'dark':'light')+'}';document.head.appendChild(s)}catch(e){}}();`;
 
 export function cspFor(scriptContent, nonce) {
-  const scriptHashes = [];
-  if (scriptContent) scriptHashes.push(`'${sha256(scriptContent)}'`);
   return [
     "default-src 'self'",
-    `script-src 'self' 'nonce-${nonce}' ${scriptHashes.join(' ')}`.trim(),
+    `script-src 'self' 'nonce-${nonce}' '${sha256(scriptContent)}'`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "media-src 'self' data: blob:",
@@ -55,44 +34,47 @@ export function cspFor(scriptContent, nonce) {
   ].join('; ');
 }
 
-function rewrite(html, { script, dist }) {
-  const match = html.match(script);
-  if (!match && dist) return null;
-  const scriptTag = match ? match[0] : '';
-  const csp = cspFor(scriptTag, NONCE);
-  const boot = `<script data-lime-boot nonce="${NONCE}">${bootScript(NONCE)}</script>`;
-  const block = `${MARK}\n${boot}\n<meta http-equiv="Content-Security-Policy" content="${csp}">\n${MARK}`;
-  if (html.includes(MARK)) return html.replace(new RegExp(`${MARK}[\\s\\S]*?${MARK}`), block);
-  return html.replace('</head>', `${block}\n</head>`);
+export function renderThemeMeta(html) {
+  const nonce = randomBytes(16).toString('base64url');
+  const script = bootScript(nonce);
+  const csp = `<meta http-equiv="Content-Security-Policy" content="${cspFor(script, nonce)}">`;
+  const boot = `<script data-lime-boot nonce="${nonce}">${script}</script>`;
+  const parts = html.split(MARK);
+  if (parts.length !== 3) throw new Error(`index.html: 需要一对 ${MARK} 标记`);
+  return `${parts[0]}${MARK}\n${csp}\n${boot}\n${MARK}${parts[2]}`;
+}
+
+export function verifyThemeMeta(html, { template = false } = {}) {
+  const policies = [...html.matchAll(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/g)];
+  const boots = [...html.matchAll(/<script data-lime-boot nonce="([\w-]+)">([\s\S]*?)<\/script>/g)];
+  if (policies.length !== 1 || boots.length !== 1) throw new Error('需要唯一的 CSP 与主题引导脚本');
+  const [, nonce, script] = boots[0];
+  const policy = policies[0];
+  if (script !== bootScript(nonce) || !policy[1].includes(`'nonce-${nonce}'`)) {
+    throw new Error('主题引导脚本或 CSP nonce 不一致');
+  }
+  for (const color of Object.values(THEME_COLORS)) {
+    if (!html.includes(`content="${color}"`)) throw new Error(`缺少主题色 ${color}`);
+  }
+  // 源码中的旧标记块会在构建时整块替换；最终产物必须先声明策略，再执行引导。
+  if (!template && (policy.index > html.indexOf('<script') || boots[0].index > html.indexOf('</head>') ||
+      policy[1] !== cspFor(script, nonce))) {
+    throw new Error('CSP 位置、策略或引导脚本哈希不一致');
+  }
 }
 
 function main() {
-  const check = process.argv.includes('--check');
-  const problems = [];
-  for (const { path, script } of FILES) {
-    const full = resolve(ROOT, path);
-    let html;
-    try { html = readFileSync(full, 'utf8'); } catch { continue; }
-    // dev 源码没有 dist 入口；dist 检查也必须能跑。
-    if (path.startsWith('dist/') && !html.includes('<script type="module"')) continue;
-    if (check) {
-      if (!html.includes('http-equiv="Content-Security-Policy"')) problems.push(`${path}: 缺少 CSP`);
-      if (!html.includes('data-lime-boot')) problems.push(`${path}: 缺少首帧主题引导脚本`);
-      for (const color of Object.values(THEME_COLORS)) {
-        if (!html.includes(`content="${color}"`)) problems.push(`${path}: 主题色 ${color} 与 js/theme.js 不一致`);
-      }
-      continue;
-    }
-    const next = rewrite(html, { script, dist: path.startsWith('dist/') });
-    if (next === null) { problems.push(`${path}: 找不到入口脚本标签，无法生成脚本哈希`); continue; }
-    if (next !== html) writeFileSync(full, next);
-  }
-  if (problems.length) {
-    console.error(problems.join('\n'));
-    process.exitCode = 1;
+  const source = readFileSync('index.html', 'utf8');
+  if (process.argv.includes('--check')) {
+    verifyThemeMeta(source, { template: true });
+    verifyThemeMeta(readFileSync('dist/index.html', 'utf8'));
+    console.log('CSP 与主题色元数据一致');
     return;
   }
-  console.log(check ? 'CSP 与主题色元数据一致' : 'CSP 与主题色元数据已写入');
+  const next = renderThemeMeta(source);
+  verifyThemeMeta(next);
+  writeFileSync('index.html', next);
+  console.log('已更新源码 index.html；请重新构建以同步离线清单');
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) main();

@@ -4,6 +4,9 @@ import { decodeWMO, advice, geocode, reverseGeocode, fetchWeather, getPosition, 
 
 const response = (value, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => value });
 
+// Node isolates this test file in its own process. Never let a late queue job reach the network.
+globalThis.fetch = () => { throw new Error('Unexpected network request outside weather mock'); };
+
 async function withFetch(mock, check) {
   const previous = globalThis.fetch;
   globalThis.fetch = mock;
@@ -328,4 +331,74 @@ test('没有显式调用定位/网络时不请求；无定位时自动天气结�
     if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
     else delete globalThis.navigator;
   }
+});
+
+test('取消定位立即停止等待，迟到的浏览器回调不能再发起查询', async () => {
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let success, requests = 0;
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+    geolocation: { getCurrentPosition(callback) { success = callback; } }
+  } });
+  try {
+    await withFetch(() => { requests++; throw new Error('unexpected request'); }, async () => {
+      const controller = new AbortController();
+      const pending = autoWeather({}, { signal: controller.signal });
+      controller.abort();
+      await assert.rejects(pending, { name: 'AbortError' });
+      success({ coords: { latitude: 1, longitude: 2 } });
+      assert.equal(requests, 0);
+    });
+  } finally {
+    if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+    else delete globalThis.navigator;
+  }
+});
+
+test('取消已合并的地点查询只影响当前调用方；排队期间取消不发送请求', async () => {
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  let requests = 0;
+  await withFetch((_url, { signal }) => {
+    requests++;
+    started.resolve(signal);
+    return reply.promise;
+  }, async () => {
+    const single = new AbortController(), queued = new AbortController();
+    const first = geocode('合并测试', { signal: single.signal });
+    const second = geocode('合并测试');
+    const signal = await started.promise;
+    const next = reverseGeocode(1, 2, { signal: queued.signal });
+    single.abort(); queued.abort();
+    assert.equal(signal.aborted, false);
+    reply.resolve(response([{ name: '合并测试', lat: 1, lon: 2 }]));
+    const outcomes = await Promise.allSettled([first, next]);
+    for (const outcome of outcomes) assert.equal(outcome.reason?.name, 'AbortError');
+    const result = await second;
+    assert.equal(result.name, '合并测试');
+    assert.equal(await geocode('合并测试'), result);
+    await assert.rejects(geocode('合并测试', { signal: single.signal }), { name: 'AbortError' });
+    assert.equal(requests, 1);
+  });
+});
+
+test('中止进行中的反向查询会终止底层请求，且不污染下次查询缓存', async () => {
+  const started = Promise.withResolvers();
+  let requests = 0;
+  await withFetch((_url, { signal }) => {
+    if (++requests === 1) {
+      started.resolve(signal);
+      return new Promise(() => {}); // 即使代理忽略中断也应立即释放队列
+    }
+    return response({ address: { city: '新地点' } });
+  }, async () => {
+    const controller = new AbortController();
+    const task = reverseGeocode(3, 4, { signal: controller.signal });
+    const signal = await started.promise;
+    controller.abort();
+    assert.equal(signal.aborted, true);
+    const next = reverseGeocode(3, 4);
+    await assert.rejects(task, { name: 'AbortError' });
+    assert.equal((await next).name, '新地点');
+    assert.equal((await reverseGeocode(3, 4)).name, '新地点');
+    assert.equal(requests, 2);
+  });
 });

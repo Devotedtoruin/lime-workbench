@@ -5,7 +5,8 @@
 //
 // BASE_URL is './' at build time, which keeps every URL relative to the document. The same
 // build then works at a domain root and under a repository path.
-const BASE = import.meta.env.BASE_URL || './';
+// Plain Node tests import the composables without Vite's environment injection.
+const BASE = (import.meta.env && import.meta.env.BASE_URL) || './';
 
 export function asset(path) {
   return BASE + String(path).replace(/^\/+/, '');

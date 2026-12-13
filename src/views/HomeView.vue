@@ -8,6 +8,7 @@ import { parseCommand, resolveLocalShortcut, preview as previewCommand } from '.
 import { previewNoteBody } from '../../js/workspace.js';
 import { SYNTAX_CATEGORIES, matchSlashHelp } from '../lib/syntax-help.js';
 import { parseOmniboxWithAI } from '../lib/ai-assist.js';
+import { useAIRequest } from '../lib/ai-request.js';
 import EmptyState from '../components/EmptyState.vue';
 import PriorityMatrix from '../components/PriorityMatrix.vue';
 import LedgerCharts from '../components/LedgerCharts.vue';
@@ -20,14 +21,15 @@ const quickText = ref('');
 const quickInput = ref(null);
 const quickForceTodo = ref(false);
 const manualHelpOpen = ref(false);
-const aiParsing = ref(false);
+const parseRequest = useAIRequest(quickText, manualHelpOpen, wb.replacementRevision);
+const aiParsing = parseRequest.busy;
 const aiParsedResult = ref(null);
+watch(parseRequest.revision, () => { aiParsedResult.value = null; }, { flush: 'sync' });
 const noteDraft = ref({ open: false, id: null, title: '', body: '' });
 const linkDraft = ref({ open: false, id: null, title: '', url: '' });
 
 watch(quickText, val => {
   quickForceTodo.value = false;
-  if (!val.trim()) aiParsedResult.value = null;
   if (val.trim() && !val.trim().startsWith('/')) {
     manualHelpOpen.value = false;
   }
@@ -180,22 +182,25 @@ function submitQuick() {
 
 async function triggerAiOmnibox() {
   const text = quickText.value.trim();
-  if (!text || aiParsing.value) return;
-  aiParsing.value = true;
+  if (!text || slashMatch.value || aiParsing.value) return;
+  aiParsedResult.value = null;
   manualHelpOpen.value = false;
+  const signal = parseRequest.start();
   try {
-    const res = await parseOmniboxWithAI(text, wb.state);
+    const res = await parseOmniboxWithAI(text, wb.state, { signal });
+    if (!parseRequest.current(signal)) return;
     if (!res.ok) {
       wb.showToast(res.error || '未能解析该指令');
       return;
     }
     aiParsedResult.value = res;
   } finally {
-    aiParsing.value = false;
+    parseRequest.finish(signal);
   }
 }
 
 function executeAiAction(act, index) {
+  if (!parseRequest.sync() || aiParsedResult.value?.actions?.[index] !== act) return;
   if (wb.execIntent(act)) {
     if (aiParsedResult.value?.actions) {
       aiParsedResult.value.actions.splice(index, 1);
@@ -208,6 +213,7 @@ function executeAiAction(act, index) {
 }
 
 function executeAllAiActions() {
+  if (!parseRequest.sync()) return;
   const list = aiParsedResult.value?.actions || [];
   if (!list.length) return;
   let count = 0;
@@ -458,7 +464,7 @@ function taskTime(task) {
           <button
             class="omnibox-ai-btn"
             type="button"
-            :disabled="aiParsing || !quickText.trim()"
+            :disabled="aiParsing || !quickText.trim() || !!slashMatch"
             title="解析复合长句（如：记录午餐 35 元，并添加明天 14:00 评审会议）"
             @click="triggerAiOmnibox"
           >

@@ -14,6 +14,7 @@ const GEO_CACHE_MAX = 60;
 const geoCache = new Map();
 let geoQueue = Promise.resolve();
 let lastGeoRequestAt = -Infinity;
+const abortError = () => new DOMException('Request canceled', 'AbortError');
 
 export class WeatherError extends Error {
   constructor(provider, code, message, status = null) {
@@ -37,14 +38,17 @@ function coordinates(lat, lon) {
 }
 
 async function fetchJson(url, provider, { signal } = {}) {
+  if (signal?.aborted) throw abortError();
   const controller = new AbortController();
-  const abort = () => controller.abort();
-  if (signal?.aborted) throw new DOMException('Request canceled', 'AbortError');
+  let stop;
+  const canceled = new Promise((_, reject) => { stop = reject; });
+  const abort = () => { stop(abortError()); controller.abort(); };
   signal?.addEventListener('abort', abort, { once: true });
   let timer;
   try {
     // 请求和 JSON 读取共同受时限约束，即使测试/代理未遵守 AbortSignal 也不挂起。
     const response = await Promise.race([
+      canceled,
       (async () => {
         const r = await fetch(url, { signal: controller.signal });
         if (!r.ok) {
@@ -66,7 +70,7 @@ async function fetchJson(url, provider, { signal } = {}) {
     ]);
     return response;
   } catch (error) {
-    if (signal?.aborted) throw new DOMException('Request canceled', 'AbortError');
+    if (signal?.aborted) throw abortError();
     if (error instanceof WeatherError) throw error;
     throw new WeatherError(provider, 'network', `${provider} 网络请求失败，请检查连接`);
   } finally {
@@ -75,21 +79,41 @@ async function fetchJson(url, provider, { signal } = {}) {
   }
 }
 
-function cachedGeocode(key, request) {
-  const hit = geoCache.get(key);
-  if (hit && hit.expiresAt > Date.now()) return hit.promise;
-  geoCache.delete(key);
-  const scheduled = geoQueue.catch(() => {}).then(async () => {
-    const wait = Math.max(0, NOMINATIM_GAP_MS - (Date.now() - lastGeoRequestAt));
-    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
-    lastGeoRequestAt = Date.now();
-    return request();
+function cachedGeocode(key, request, { signal } = {}) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  let entry = geoCache.get(key);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    const controller = new AbortController();
+    entry = { controller, users: 0, expiresAt: Date.now() + GEO_CACHE_TTL_MS };
+    entry.promise = geoQueue.then(async () => {
+      if (controller.signal.aborted) throw abortError();
+      const wait = Math.max(0, NOMINATIM_GAP_MS - (Date.now() - lastGeoRequestAt));
+      if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+      if (controller.signal.aborted) throw abortError();
+      lastGeoRequestAt = Date.now();
+      return request({ signal: controller.signal });
+    });
+    geoQueue = entry.promise.then(() => { entry.controller = null; }, () => {
+      if (geoCache.get(key) === entry) geoCache.delete(key);
+    });
+    geoCache.set(key, entry);
+    if (geoCache.size > GEO_CACHE_MAX) geoCache.delete(geoCache.keys().next().value);
+  }
+  // One canceled consumer must not cancel other callers sharing this lookup.
+  if (!entry.controller) return entry.promise;
+  entry.users++;
+  if (!signal) return entry.promise;
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      if (--entry.users === 0 && entry.controller) {
+        if (geoCache.get(key) === entry) geoCache.delete(key);
+        entry.controller.abort();
+      }
+      reject(abortError());
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    entry.promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
-  geoQueue = scheduled.catch(() => {});
-  const promise = scheduled.catch(error => { geoCache.delete(key); throw error; });
-  geoCache.set(key, { promise, expiresAt: Date.now() + GEO_CACHE_TTL_MS });
-  if (geoCache.size > GEO_CACHE_MAX) geoCache.delete(geoCache.keys().next().value);
-  return promise;
 }
 
 /** WMO 天气代码 → 中文 + 图标 */
@@ -128,8 +152,9 @@ export function decodeWMO(code) {
 }
 
 /** 请求定位只发生于显式调用；拒绝授权/无可用定位时返回 null。 */
-export function getPosition(timeout = 8000) {
-  return new Promise(resolve => {
+export function getPosition(timeout = 8000, { signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
     const location = typeof navigator === 'undefined' ? null : navigator.geolocation;
     if (!location || !Number.isFinite(timeout) || timeout < 1 || timeout > 30000) return resolve(null);
     let finished = false;
@@ -137,9 +162,13 @@ export function getPosition(timeout = 8000) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      resolve(value);
+      signal?.removeEventListener('abort', abort);
+      if (signal?.aborted) reject(abortError());
+      else resolve(value);
     };
+    const abort = () => finish(null);
     const timer = setTimeout(() => finish(null), timeout);
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       location.getCurrentPosition(
         pos => {
@@ -196,15 +225,15 @@ function locationName(address = {}, displayName = '', keepDistrict = false) {
 }
 
 /** 经纬度 → 城市名；请求与搜索共享一秒间隔。 */
-export function reverseGeocode(lat, lon) {
+export function reverseGeocode(lat, lon, options) {
   const coord = coordinates(lat, lon);
   const key = `reverse:${coord.lat.toFixed(4)},${coord.lon.toFixed(4)}`;
-  return cachedGeocode(key, async () => {
+  return cachedGeocode(key, async requestOptions => {
     const params = new URLSearchParams({ format: 'json', addressdetails: '1', lat: String(coord.lat), lon: String(coord.lon), zoom: '10', 'accept-language': 'zh-CN' });
-    const data = await fetchJson(`${NOMINATIM}/reverse?${params}`, 'Nominatim');
+    const data = await fetchJson(`${NOMINATIM}/reverse?${params}`, 'Nominatim', requestOptions);
     if (!data || typeof data !== 'object' || !data.address) return null;
     return { name: locationName(data.address, data.display_name) || '当前位置', detail: data.display_name || '' };
-  });
+  }, options);
 }
 
 function canonical(value) {
@@ -283,15 +312,15 @@ function chosenPlace(rows, query) {
 }
 
 /** 手动城市查询：无匹配或同名地点有歧义时返回 null，网络失败抛 WeatherError。 */
-export function geocode(city) {
+export function geocode(city, options) {
   const query = String(city || '').trim().replace(/\s+/g, ' ');
   if (!query || query.length > 120) return Promise.resolve(null);
   const key = `search:${query.toLocaleLowerCase()}`;
-  return cachedGeocode(key, async () => {
+  return cachedGeocode(key, async requestOptions => {
     const params = new URLSearchParams({ format: 'json', addressdetails: '1', limit: '10', layer: 'address', q: query, 'accept-language': 'zh-CN' });
-    const rows = await fetchJson(`${NOMINATIM}/search?${params}`, 'Nominatim');
+    const rows = await fetchJson(`${NOMINATIM}/search?${params}`, 'Nominatim', requestOptions);
     return chosenPlace(rows, query);
-  });
+  }, options);
 }
 
 /** 拉天气；坐标和预报天数先验证，错误携带 provider/code/status。 */
@@ -424,13 +453,13 @@ export function advice(wx, profile = {}, now = new Date()) {
 
 /** 一键搞定：仅被用户调用时才定位 → 城市名 → 天气 → 建议。 */
 export async function autoWeather(profile = {}, options = {}) {
-  const checkCanceled = () => { if (options.signal?.aborted) throw new DOMException('Request canceled', 'AbortError'); };
+  const checkCanceled = () => { if (options.signal?.aborted) throw abortError(); };
   checkCanceled();
-  const pos = await getPosition();
+  const pos = await getPosition(undefined, options);
   checkCanceled();
   if (!pos) return { ok: false, reason: 'no-location', message: '无法获取定位，请手动输入城市' };
   let place = null;
-  try { place = await reverseGeocode(pos.lat, pos.lon); }
+  try { place = await reverseGeocode(pos.lat, pos.lon, options); }
   catch { /* 地址查询失败仍可按坐标显示天气 */ }
   try {
     checkCanceled();
@@ -445,6 +474,7 @@ export async function autoWeather(profile = {}, options = {}) {
   } catch (error) {
     checkCanceled();
     return { ok: false, reason: 'weather-unavailable', message: error.message || '天气获取失败',
+      place: place?.name || '当前位置', coord: pos,
       code: error.code || 'unknown', status: error.status ?? null };
   }
 }

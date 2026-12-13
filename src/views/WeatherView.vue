@@ -1,19 +1,16 @@
 <script setup>
 import { ref } from 'vue';
 import { asset } from '../lib/assets.js';
-import { useWorkbench } from '../composables/useWorkbench.js';
 import { useWeather } from '../composables/useWeather.js';
 
-const wb = useWorkbench();
 const weather = useWeather();
 
 const cityInput = ref('');
 
-function searchCity() {
+async function searchCity() {
   const name = cityInput.value.trim();
-  if (!name) return;
-  weather.searchCity(name);
-  cityInput.value = '';
+  if (!name || weather.busy.value) return;
+  if (await weather.searchCity(name) && cityInput.value.trim() === name) cityInput.value = '';
 }
 </script>
 
@@ -29,7 +26,7 @@ function searchCity() {
 
     <p v-if="weather.error.value" class="weather-error" role="alert">
       <span>{{ weather.error.value }}</span>
-      <button class="btn btn-soft btn-sm" type="button" @click="weather.retry()">重试</button>
+      <button class="btn btn-soft btn-sm" type="button" :disabled="weather.busy.value" @click="weather.retry()">重试</button>
     </p>
 
     <section class="panel glass rim weather-hero" :aria-busy="weather.busy.value">

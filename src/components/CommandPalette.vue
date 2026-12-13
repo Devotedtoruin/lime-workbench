@@ -1,11 +1,15 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
+import { useAIRequest } from '../lib/ai-request.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
-import { understand, askLLM, normalizeAction, isLLMReady, loadAgentConfig, resolveAgentEndpoint, looksLikeAssistantRequest, loadAgentSession, saveAgentSession, clearAgentSession } from '../../js/agent.js';
+import {
+  understand, askLLM, normalizeAction, isLLMReady, resolveAgentEndpoint, looksLikeAssistantRequest,
+  loadAgentSession, saveAgentSession, clearAgentSession, AGENT_SESSION_LIMIT
+} from '../../js/agent.js';
 import { parseCommandList, preview } from '../../js/command.js';
 import { searchAll, KIND_LABELS } from '../../js/search.js';
-import { SYNTAX_CATEGORIES, matchSlashHelp } from '../lib/syntax-help.js';
+import { matchSlashHelp } from '../lib/syntax-help.js';
 
 const props = defineProps({ open: Boolean });
 const emit = defineEmits(['update:open', 'new-task']);
@@ -19,34 +23,31 @@ const intents = ref([]);
 const intent = computed(() => intents.value[0] || null);
 // Local shortcuts (bare "跑步" / "打开日历") only navigate or prefill; they never write a record.
 const shortcut = ref(null);
-const savedSession = loadAgentSession();
-const chatHistory = ref(savedSession?.messages || []);
-const sessionId = ref(savedSession?.id || newSessionId());
-const sessionCount = computed(() => chatHistory.value.filter(message => message.role === 'user').length);
+const session = ref(loadAgentSession() || newSession());
+const sessionCount = computed(() => session.value.messages.filter(message => message.role === 'user').length);
+const reply = ref('');
+const needLLM = ref(false);
+const includeSummary = ref(false);
+const request = useAIRequest(input, includeSummary, () => props.open);
+const sending = request.busy;
 
-function newSessionId() {
-  return (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`).slice(0, 8);
-}
-function persistSession() {
-  saveAgentSession({ id: sessionId.value, messages: chatHistory.value });
+function newSession() {
+  const id = (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`).slice(0, 8);
+  return { id, messages: [] };
 }
 function resetSession() {
   clearAgentSession();
-  chatHistory.value = [];
-  sessionId.value = newSessionId();
-  intents.value = [];
-  shortcut.value = null;
-  reply.value = '';
-  needLLM.value = false;
 }
-const reply = ref('');
-const needLLM = ref(false);
-const sending = ref(false);
-const includeSummary = ref(false);
+watch(wb.replacementRevision, resetSession, { flush: 'sync' });
+watch(request.config, () => {
+  session.value = newSession();
+  input.value = '';
+  includeSummary.value = false;
+}, { flush: 'sync' });
 const suggestions = ['/help', '明天 15:00 提交周报', '午餐 32 元', '骑行 30 分钟', '开始专注 45 分钟', '便签：版本发布清单'];
 
 const slashHelp = computed(() => matchSlashHelp(input.value));
-const canSendAI = computed(() => needLLM.value && isLLMReady() && !slashHelp.value);
+const canSendAI = computed(() => props.open && needLLM.value && isLLMReady(request.config.value) && !slashHelp.value);
 
 function applyExample(val) {
   input.value = val;
@@ -88,16 +89,13 @@ function openResult(item) {
 }
 
 watch(() => props.open, async open => {
+  input.value = '';
   if (open) {
-    input.value = '';
-    intents.value = [];
-    shortcut.value = null;
-    reply.value = '';
-    needLLM.value = false;
+    request.sync();
     await nextTick();
     inputEl.value?.focus();
   }
-});
+}, { flush: 'sync' });
 
 watch(input, value => {
   const text = value.trim();
@@ -118,20 +116,15 @@ watch(input, value => {
   else if (result.shortcut) shortcut.value = result.shortcut;
   else if (result.reply) reply.value = result.reply;
   else if (result.needLLM) needLLM.value = true;
-});
+}, { flush: 'sync' });
 
-function close() { emit('update:open', false); }
-
-function onGlobalKey(event) {
-  if (props.open && event.key === 'Escape') {
-    event.preventDefault();
-    close();
-  }
+function close() {
+  input.value = '';
+  emit('update:open', false);
 }
-onMounted(() => window.addEventListener('keydown', onGlobalKey));
-onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey));
 
 function execute() {
+  if (!props.open || !input.value.trim() || slashHelp.value || !request.sync()) return;
   if (shortcut.value) {
     if (wb.execShortcut(shortcut.value)) close();
     return;
@@ -146,38 +139,36 @@ function execute() {
 }
 
 async function sendAI() {
-  if (!canSendAI.value || sending.value) return;
-  const cfg = loadAgentConfig();
-  let endpoint;
-  try { endpoint = resolveAgentEndpoint(cfg); } catch (error) { reply.value = error.message; return; }
+  if (!canSendAI.value || sending.value || !request.sync()) return;
+  const signal = request.start();
   const question = input.value.trim();
-  const history = chatHistory.value.slice(-8);
-  sending.value = true;
+  const history = session.value.messages.slice(-8);
   try {
-    const res = await askLLM(question, cfg, includeSummary.value ? wb.state : null, { history });
+    const res = await askLLM(question, request.config.value, includeSummary.value ? wb.state : null, { history, signal });
+    if (!request.current(signal)) return;
     const answer = res?.reply || 'AI 没有返回内容，本地规则与检索仍可正常使用。';
     reply.value = answer;
-    const actions = (Array.isArray(res?.actions) ? res.actions : []).map(normalizeAction).filter(Boolean);
-    if (actions.length) intents.value = actions;
-    chatHistory.value.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
-    if (chatHistory.value.length > 20) chatHistory.value = chatHistory.value.slice(-20);
-    persistSession();
+    if (!res || res.error) return;
+    intents.value = res.actions.map(normalizeAction).filter(Boolean);
+    session.value.messages.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
+    session.value.messages = session.value.messages.slice(-AGENT_SESSION_LIMIT);
+    saveAgentSession(session.value);
   } catch (error) {
-    reply.value = error?.message || '请求未完成，请检查网络连接或接口配置';
+    if (request.current(signal)) reply.value = error?.message || '请求未完成，请检查网络连接或接口配置';
   } finally {
-    sending.value = false;
+    request.finish(signal);
   }
 }
 
 const endpointOrigin = computed(() => {
-  try { return new URL(resolveAgentEndpoint(loadAgentConfig())).origin; } catch { return ''; }
+  try { return new URL(resolveAgentEndpoint(request.config.value)).origin; } catch { return ''; }
 });
 
 function onKeydown(event) {
-  if (event.key === 'Escape') { event.preventDefault(); close(); return; }
+  if (!props.open || event.isComposing || event.keyCode === 229 || slashHelp.value) return;
   if (event.key === 'ArrowDown') { event.preventDefault(); moveActive(1); return; }
   if (event.key === 'ArrowUp') { event.preventDefault(); moveActive(-1); return; }
-  if (event.key === 'Enter' && !event.isComposing) {
+  if (event.key === 'Enter') {
     event.preventDefault();
     if (intent.value || shortcut.value) execute();
     else if (showResults.value) openResult(results.value[activeIndex.value]);
@@ -317,8 +308,8 @@ function onKeydown(event) {
         <div class="command-foot">
           <span><kbd>↵</kbd> 确认 <kbd>↑↓</kbd> 选择结果 <kbd>Esc</kbd> 关闭</span>
           <span class="command-session">
-            AI 会话 #{{ sessionId }} · {{ sessionCount }} 轮
-            <button v-if="sessionCount" type="button" class="session-reset" @click="resetSession">新会话</button>
+            AI 会话 #{{ session.id }} · {{ sessionCount }} 轮
+            <button v-if="sessionCount || sending" type="button" class="session-reset" @click="resetSession">新会话</button>
           </span>
         </div>
       </section>

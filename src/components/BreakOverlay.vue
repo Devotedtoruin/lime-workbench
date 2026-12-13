@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 
@@ -59,9 +59,6 @@ function close() {
   stop();
   wb.breakOpen.value = false;
 }
-function onKey(event) {
-  if (event.key === 'Escape' && wb.breakOpen.value) close();
-}
 let previousOverflow = '';
 watch(() => wb.breakOpen.value, open => {
   if (open) {
@@ -77,17 +74,15 @@ watch(() => wb.breakOpen.value, open => {
     document.body.style.overflow = previousOverflow;
   }
 });
-onMounted(() => window.addEventListener('keydown', onKey));
 onBeforeUnmount(() => {
   stop();
-  document.body.style.overflow = previousOverflow;
-  window.removeEventListener('keydown', onKey);
+  if (wb.breakOpen.value) document.body.style.overflow = previousOverflow;
 });
 </script>
 
 <template>
   <Teleport to="body">
-    <Transition name="break">
+    <Transition name="break" @before-leave="el => { el.inert = true; }">
       <div v-if="wb.breakOpen.value" class="break-overlay" role="dialog" aria-modal="true" aria-label="休息计时">
         <div class="break-glow" aria-hidden="true"></div>
         <article class="break-card glass">

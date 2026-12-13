@@ -53,33 +53,68 @@ function cleanConfig(cfg) {
   return result;
 }
 
+function readAgentRecord(raw) {
+  try { return JSON.parse((raw === undefined ? localStorage.getItem(KEY) : raw) || '{}'); }
+  catch { return null; }
+}
+
 export function loadAgentConfig() {
-  try {
-    return cleanConfig(JSON.parse(localStorage.getItem(KEY) || '{}'));
-  } catch {
-    return { ...DEFAULT_AGENT };
-  }
+  return cleanConfig(readAgentRecord());
+}
+
+// Preferences such as autoModels don't change the recipient of a conversation.
+export function sameAgentService(a, b) {
+  return ['provider', 'baseUrl', 'apiKey', 'model', 'persona'].every(key => a[key] === b[key]);
+}
+
+// The storage event only fires in *other* tabs. Same-tab writes reset subscribers synchronously.
+const resetListeners = new Set();
+function onStorage(event) {
+  if (event.key === null) return clearAgentSession();
+  if (event.key !== KEY) return;
+  const before = cleanConfig(readAgentRecord(event.oldValue));
+  const after = cleanConfig(readAgentRecord(event.newValue));
+  if (!event.newValue || !sameAgentService(before, after)) clearAgentSession();
+}
+export function onAgentSessionReset(listener) {
+  if (!resetListeners.size) globalThis.window?.addEventListener('storage', onStorage);
+  resetListeners.add(listener);
+  return () => {
+    resetListeners.delete(listener);
+    if (!resetListeners.size) globalThis.window?.removeEventListener('storage', onStorage);
+  };
 }
 
 /** storage 被禁用或写满时不让设置对话框崩溃；调用方可据 false 提示未保存。 */
 export function saveAgentConfig(cfg) {
   if (!validateAgentConfig(cfg).valid) return false;
+  const next = cleanConfig(cfg);
+  const previous = readAgentRecord();
+  const changed = !sameAgentService(cleanConfig(previous), next);
+  // Rotate an opaque, non-secret id on service/key changes, not preference-only writes.
+  // It lives in the same atomic storage write and is not part of the editable config.
+  if (changed && configObject(previous)) {
+    next.serviceId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  } else if (SESSION_ID.test(previous?.serviceId || '')) {
+    next.serviceId = previous.serviceId;
+  }
   try {
-    localStorage.setItem(KEY, JSON.stringify(cleanConfig(cfg)));
-    return true;
+    localStorage.setItem(KEY, JSON.stringify(next));
   } catch {
     return false;
   }
+  if (changed) clearAgentSession();
+  return true;
 }
 
 /** 彻底删除保存的 AI 配置（地址、模型、Key、人设），而不是写入一份空配置。 */
 export function resetAgentConfig() {
   try {
     localStorage.removeItem(KEY);
-    return true;
   } catch {
     return false;
   }
+  return clearAgentSession();
 }
 
 function cleanSessionMessage(message) {
@@ -90,12 +125,25 @@ function cleanSessionMessage(message) {
   return { role: message.role, content };
 }
 
+// A suspended tab can miss storage events. Never copy the API key or persona into history.
+function sessionRecipient() {
+  const record = readAgentRecord();
+  const config = cleanConfig(record);
+  const { endpoint, model } = validateAgentConfig(config);
+  const id = SESSION_ID.test(record?.serviceId || '') ? record.serviceId : '';
+  return JSON.stringify([config.provider, endpoint, model, id]);
+}
+
 /** AI 会话只存在当前标签页的 sessionStorage：刷新仍在，关掉页面即消失，可被彻底清除。 */
 export function loadAgentSession() {
   try {
     if (typeof sessionStorage === 'undefined') return null;
     const raw = JSON.parse(sessionStorage.getItem(AGENT_SESSION_KEY) || 'null');
     if (!configObject(raw) || typeof raw.id !== 'string' || !SESSION_ID.test(raw.id)) return null;
+    if (raw.recipient !== sessionRecipient()) {
+      sessionStorage.removeItem(AGENT_SESSION_KEY);
+      return null;
+    }
     const messages = (Array.isArray(raw.messages) ? raw.messages : [])
       .map(cleanSessionMessage).filter(Boolean).slice(-AGENT_SESSION_LIMIT);
     return messages.length ? { id: raw.id, messages } : null;
@@ -114,7 +162,7 @@ export function saveAgentSession(session) {
       sessionStorage.removeItem(AGENT_SESSION_KEY);
       return true;
     }
-    sessionStorage.setItem(AGENT_SESSION_KEY, JSON.stringify({ id: session.id, messages }));
+    sessionStorage.setItem(AGENT_SESSION_KEY, JSON.stringify({ id: session.id, messages, recipient: sessionRecipient() }));
     return true;
   } catch {
     return false;
@@ -127,6 +175,8 @@ export function clearAgentSession() {
     return true;
   } catch {
     return false;
+  } finally {
+    for (const listener of resetListeners) listener();
   }
 }
 
@@ -323,9 +373,14 @@ export function resolveAgentEndpoint(cfg = loadAgentConfig()) {
 export async function listAgentModels(cfg = loadAgentConfig(), options = {}) {
   const validation = validateAgentConfig(cfg, { requireKey: true });
   if (!validation.valid) return { ok: false, models: [], error: validation.error, reply: validation.reply };
+  const signal = options?.signal;
+  const aborted = { ok: false, models: [], error: 'aborted', reply: '已取消拉取模型。' };
+  if (signal?.aborted) return aborted;
   const timeoutMs = positiveNumber(options?.timeoutMs, 60_000) ? options.timeoutMs : 15_000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
   try {
     const base = validation.endpoint.replace(/\/chat\/completions$/, '');
     const response = await fetch(`${base}/models`, {
@@ -336,11 +391,13 @@ export async function listAgentModels(cfg = loadAgentConfig(), options = {}) {
       signal: controller.signal,
       referrerPolicy: 'no-referrer'
     });
+    if (signal?.aborted) return aborted;
     if (!response?.ok) {
       const status = Number.isInteger(response?.status) ? `（HTTP ${response.status}）` : '';
       return { ok: false, models: [], error: 'http', reply: `拉取模型失败${status}，请检查服务地址和 API Key；也可以手动填写模型名称。` };
     }
     const data = await response.json();
+    if (signal?.aborted) return aborted;
     const list = Array.isArray(data?.data) ? data.data
       : Array.isArray(data?.models) ? data.models : [];
     const models = [...new Set(list
@@ -350,12 +407,14 @@ export async function listAgentModels(cfg = loadAgentConfig(), options = {}) {
     if (!models.length) return { ok: false, models: [], error: 'empty', reply: '服务返回了空模型列表；可以手动填写模型名称。' };
     return { ok: true, models, reply: `已拉取 ${models.length} 个模型；可从输入框的候选列表选择。` };
   } catch (error) {
+    if (signal?.aborted) return aborted;
     return {
       ok: false, models: [], error: error?.name === 'AbortError' ? 'timeout' : 'network',
       reply: error?.name === 'AbortError' ? '拉取模型超时，请稍后重试。' : '无法连接模型列表接口，可能是网络或跨域限制。'
     };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 

@@ -1,12 +1,12 @@
 // Dev-only CDP probe: emulate a 390px phone, report overflow offenders and screenshot.
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const EDGE = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const PORT = 9333;
-const url = process.argv[2] || 'http://127.0.0.1:5173/?page=home';
+const url = process.argv[2] || 'http://127.0.0.1:3000/?page=home';
 const out = process.argv[3] || join(tmpdir(), 'lime-shots', 'probe.png');
 const width = Number(process.argv[4] || 390);
 const height = Number(process.argv[5] || 900);
@@ -65,6 +65,7 @@ async function main() {
   console.log(result.result?.result?.value || JSON.stringify(result));
 
   const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
+  mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, Buffer.from(shot.result.data, 'base64'));
   console.log('screenshot:', out);
   ws.close();

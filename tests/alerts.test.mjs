@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  MAX_PENDING_ALERTS, upsertAlert, ackAlert, removeSourceAlerts,
+  MAX_PENDING_ALERTS, upsertAlert, upsertAlerts, ackAlert, removeSourceAlerts,
   snoozeAlert, visibleAlerts, nextUpcoming, upcomingList, upcomingEntries
 } from '../js/alerts.js';
 import { defaultState, parseBackup, parseStoredState } from '../js/state.js';
@@ -17,6 +17,24 @@ const reminder = (id = 'water', patch = {}) => ({ id, kind: 'interval', label: '
 const candidate = (id, dueAt, patch = {}) => ({ sourceKind: 'reminder', sourceId: id,
   label: '喝水', dueAt, icon: 'water', isSnoozed: false, ...patch });
 const freeze = list => Object.freeze(list.map(Object.freeze));
+
+test('batch upsert after sleep is atomic and matches ordered single updates, including active snoozes', () => {
+  const original = freeze([alert('water', { snoozedUntil: T0 + 20_000 }), alert('other')]);
+  const incoming = freeze([alert('new'), alert('water'), alert('new', { label: '更新' }),
+    alert('focus', { sourceKind: 'focus' })]);
+  const expected = incoming.reduce((all, item) => upsertAlert(all, item, T0), original);
+  const result = upsertAlerts(original, incoming, T0);
+  assert.deepEqual(result, expected);
+  assert.equal(result[1], original[1]);
+  assert.equal(result[0].snoozedUntil, T0 + 20_000);
+  assert.equal(result[2].label, '更新');
+  const full = Array.from({ length: MAX_PENDING_ALERTS }, (_, i) => alert(`item-${i}`));
+  assert.deepEqual(upsertAlerts([], full, T0), full);
+  assert.throws(() => upsertAlerts(original, full, T0), /capacity/i);
+  assert.throws(() => upsertAlerts(original, [alert(), { label: '无效' }], T0));
+  assert.throws(() => upsertAlerts([], [alert(), , alert('second')], T0));
+  assert.equal(original.length, 2);
+});
 
 function queueDue(reminders, pending, now) {
   let alerts = pending;

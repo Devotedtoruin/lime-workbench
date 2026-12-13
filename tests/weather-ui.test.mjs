@@ -63,3 +63,73 @@ test('external location changes invalidate even before their storage listener ru
   pending.resolve({ name: '旧地点', lat: 1, lon: 2 }); await run;
   assert.equal(env.writes, 0); assert.equal(env.state.settings.place, '新地点');
 });
+
+test('retry repeats the failed city, never GPS or an unrelated saved forecast', async () => {
+  for (const saved of [false, true]) {
+    const calls = [];
+    const env = fixture({
+      async geocode(city) {
+        calls.push(city);
+        if (calls.length === 1) throw new Error('查询失败');
+        return { name: '杭州市', lat: 30, lon: 120 };
+      },
+      async autoWeather() { calls.push('GPS'); },
+      async fetchWeather(lat, lon) { calls.push([lat, lon]); return {}; }
+    });
+    if (saved) env.replace({ place: '上海', coord: { lat: 31, lon: 121 } });
+    assert.equal(await env.controller.city('  浙江 杭州  '), false);
+    assert.equal(await env.controller.retry(), true);
+    assert.equal(await env.controller.retry(), false);
+    assert.deepEqual(calls, ['浙江 杭州', '浙江 杭州', [30, 120]]);
+    assert.equal(env.writes, 1);
+    assert.equal(env.rendered[0][1], '杭州市');
+  }
+});
+
+test('a failed forecast retries the resolved coordinates without re-searching or re-locating', async () => {
+  for (const kind of ['city', 'auto', 'saved']) {
+    const place = '杭州', coord = { lat: 30, lon: 120 };
+    const calls = [];
+    const env = fixture({
+      async geocode(city) { calls.push(city); return { name: place, ...coord }; },
+      async autoWeather() { calls.push('GPS'); return { ok: false, reason: 'weather-unavailable', place, coord }; },
+      async fetchWeather(lat, lon) {
+        calls.push([lat, lon]);
+        if (kind !== 'auto' && calls.length === (kind === 'city' ? 2 : 1)) throw new Error('离线');
+        return {};
+      }
+    });
+    if (kind === 'saved') env.replace({ place, coord });
+    const first = kind === 'city' ? env.controller.city(place)
+      : kind === 'auto' ? env.controller.locate() : env.controller.refreshSaved();
+    assert.equal(await first, false);
+    assert.equal(await env.controller.retry(), true);
+    assert.deepEqual(calls, kind === 'auto' ? ['GPS', [30, 120]]
+      : kind === 'city' ? [place, [30, 120], [30, 120]] : [[30, 120], [30, 120]]);
+    assert.equal(env.writes, kind === 'saved' ? 0 : 1);
+    assert.equal(env.rendered[0][1], place);
+  }
+});
+
+test('only the latest current failure is retryable; duplicate retries cannot race', async () => {
+  const pending = deferred();
+  const calls = [];
+  const env = fixture({
+    geocode(city, { signal }) {
+      calls.push({ city, signal });
+      return calls.length === 3 ? pending.promise : null;
+    }
+  });
+  assert.equal(await env.controller.retry(), false);
+  await env.controller.city('杭州');
+  await env.controller.city('南京');
+  const retry = env.controller.retry();
+  assert.equal(await env.controller.retry(), false);
+  assert.deepEqual(calls.map(c => c.city), ['杭州', '南京', '南京']);
+  env.replace();
+  assert.equal(calls[2].signal.aborted, true);
+  pending.resolve(null);
+  assert.equal(await retry, false);
+  assert.equal(await env.controller.retry(), false);
+  assert.equal(env.messages.length, 2);
+});

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const EDGE = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const PORT = Number(process.env.PORT || 9334);
-const BASE = process.env.BASE || 'http://127.0.0.1:5173/';
+const BASE = process.env.BASE || 'http://127.0.0.1:3000/';
 const OUT = join(tmpdir(), 'lime-shots');
 mkdirSync(OUT, { recursive: true });
 

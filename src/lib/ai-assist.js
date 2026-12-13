@@ -31,14 +31,17 @@ export function getAIStatus() {
   };
 }
 
-async function callJsonChat({ systemPrompt, userPrompt, maxTokens = 600, timeoutMs = 20000 }) {
+async function callJsonChat({ systemPrompt, userPrompt, maxTokens = 600, timeoutMs = 20000, signal }) {
+  if (signal?.aborted) return { ok: false };
   const cfg = loadAgentConfig();
   const v = validateAgentConfig(cfg, { requireKey: true });
   if (!v.valid) {
     return { ok: false, unconfigured: true, error: v.reply || '尚未配置有效的接口密钥' };
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
   try {
     // 与 js/agent.js 一致：不跟随跨域重定向、不带凭据、不透传 Referer，
     // 避免重定向把 Bearer Key 转发到未配置的主机。
@@ -76,6 +79,7 @@ async function callJsonChat({ systemPrompt, userPrompt, maxTokens = 600, timeout
     return { ok: false, error: msg };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -105,14 +109,16 @@ function splitCompositeSegments(text) {
     .filter(Boolean);
 }
 
-export async function parseOmniboxWithAI(text, state) {
+export async function parseOmniboxWithAI(text, state, { signal } = {}) {
   const clean = String(text || '').trim();
   if (!clean) return { ok: false, error: '请输入指令内容' };
+  if (signal?.aborted) return { ok: false, error: '已取消解析' };
 
   const status = getAIStatus();
   if (status.configured && isLLMReady()) {
     const cfg = loadAgentConfig();
-    const res = await askLLM(clean, cfg, state);
+    const res = await askLLM(clean, cfg, state, { signal });
+    if (signal?.aborted) return { ok: false, error: '已取消解析' };
     const normalizedActions = (Array.isArray(res?.actions) ? res.actions : [])
       .map(normalizeAction)
       .filter(Boolean);
@@ -196,9 +202,10 @@ function buildLocalSubtasks(taskText) {
   ];
 }
 
-export async function breakdownSubtasksWithAI(taskText, tag = '') {
+export async function breakdownSubtasksWithAI(taskText, tag = '', { signal } = {}) {
   const clean = String(taskText || '').trim();
   if (!clean) return { ok: false, error: '请先填写任务名称' };
+  if (signal?.aborted) return { ok: false, error: '已取消拆解' };
 
   const status = getAIStatus();
   if (status.configured) {
@@ -208,7 +215,8 @@ export async function breakdownSubtasksWithAI(taskText, tag = '') {
       '每条步骤不超过 36 个字，动词开头，不要编号前缀，不要输出额外解释。'
     ].join('\n');
     const usr = `任务名称：${clean}${tag ? `\n分类标签：${tag}` : ''}`;
-    const res = await callJsonChat({ systemPrompt: sys, userPrompt: usr, maxTokens: 360 });
+    const res = await callJsonChat({ systemPrompt: sys, userPrompt: usr, maxTokens: 360, signal });
+    if (signal?.aborted) return { ok: false, error: '已取消拆解' };
     if (res.ok) {
       const parsed = extractJsonObject(res.content);
       const rawSteps = Array.isArray(parsed?.steps) ? parsed.steps : [];
@@ -237,19 +245,19 @@ function buildLocalStandupPolish({
   range = 'today',
   doneTasks = [],
   doingTasks = [],
+  doneCount = doneTasks.length,
+  doingCount = doingTasks.length,
   focusMinutes = 0,
   currentHighlights = '',
   currentBlockers = ''
 }) {
   const periodLabel = range === 'week' ? '本周' : '今日';
-  const doneCount = doneTasks.length;
-  const doingCount = doingTasks.length;
-
   const tagGroups = new Map();
   for (const t of doneTasks) {
     const k = t.tag || '日常推进';
     tagGroups.set(k, (tagGroups.get(k) || 0) + 1);
   }
+  if (doneCount > doneTasks.length) tagGroups.set('其余未展示', doneCount - doneTasks.length);
   const tagSummary = [...tagGroups.entries()]
     .map(([k, n]) => `${k} ${n} 项`)
     .join('、');
@@ -340,15 +348,19 @@ function buildLocalStandupPolish({
 }
 
 export async function polishStandupWithAI({
+  signal,
   style = 'report',
   range = 'today',
   doneTasks = [],
   doingTasks = [],
+  doneCount = doneTasks.length,
+  doingCount = doingTasks.length,
   focusMinutes = 0,
   notes = [],
   currentHighlights = '',
   currentBlockers = ''
 }) {
+  if (signal?.aborted) return { ok: false, error: '已取消润色' };
   const styleMeta = STANDUP_POLISH_STYLES.find(s => s.id === style) || STANDUP_POLISH_STYLES[0];
   const status = getAIStatus();
 
@@ -371,6 +383,8 @@ export async function polishStandupWithAI({
       reportType: periodLabel,
       style: styleMeta.label,
       focusMinutes,
+      completedCount: doneCount,
+      inProgressCount: doingCount,
       completedTasks: doneTasks.map(t => ({ text: t.text, tag: t.tag })),
       inProgressTasks: doingTasks.map(t => ({ text: t.text, tag: t.tag, time: t.time })),
       recentNotes: notes.map(n => n.title),
@@ -378,7 +392,8 @@ export async function polishStandupWithAI({
       draftBlockers: currentBlockers
     });
 
-    const res = await callJsonChat({ systemPrompt: sys, userPrompt: usr, maxTokens: 500 });
+    const res = await callJsonChat({ systemPrompt: sys, userPrompt: usr, maxTokens: 500, signal });
+    if (signal?.aborted) return { ok: false, error: '已取消润色' };
     if (res.ok) {
       const parsed = extractJsonObject(res.content);
       if (parsed && typeof parsed.highlights === 'string' && parsed.highlights.trim()) {
@@ -402,6 +417,8 @@ export async function polishStandupWithAI({
     range,
     doneTasks,
     doingTasks,
+    doneCount,
+    doingCount,
     focusMinutes,
     currentHighlights,
     currentBlockers

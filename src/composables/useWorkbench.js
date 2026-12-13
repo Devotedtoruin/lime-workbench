@@ -1,12 +1,9 @@
 // 响应式全局状态中心（Vue 3 Composition API）
-// 100% 兼容原有 localStorage 数据格式（lime-workbench-v4、lime-appearance-v2、lime-agent-v1）
-import { reactive, ref, computed, watch } from 'vue';
-import {
-  displayNameOf, avatarOf, todayKey, monthKey, workedMinutes,
-  offCountdown, timeOnDate, monthSummary, pad
-} from '../../js/core.js';
+import { reactive, ref, computed, watch, toRaw } from 'vue';
+import { displayNameOf, avatarOf, todayKey, monthSummary, pad } from '../../js/core.js';
 import { defaultState, parseBackup, MAX_BACKUP_CHARS, validateText, TEXT_LIMITS, COLLECTION_LIMITS } from '../../js/state.js';
 import { createStateStore, unavailableStorage, STORAGE_KEY } from '../../js/storage.js';
+import { createExtensionStore, EXT_STORAGE_KEY } from '../../js/extension-store.js';
 import {
   defaultAppearance, loadAppearance, saveAppearance, applyAppearance, resetAppearance, WIDGET_NAMES
 } from '../../js/appearance.js';
@@ -14,10 +11,10 @@ import {
   PRESETS, TIMER_PRESETS, makeInterval, makeTimer, makeDaily, makeOnce,
   pauseReminder, resumeReminder, scanDue, advance, progress, humanRemain, chime
 } from '../../js/reminders.js';
-import { CATEGORIES, categoryIcon, preview, parseCommand } from '../../js/command.js';
+import { CATEGORIES, parseCommand } from '../../js/command.js';
 import { remainingFocus, settleFocus, startFocus, pauseFocus, resetFocus } from '../../js/focus.js';
-import { upsertAlert, ackAlert, snoozeAlert, visibleAlerts, upcomingEntries, removeSourceAlerts } from '../../js/alerts.js';
-import { taskBucket, selectTodayTasks, uniqueTaskById } from '../../js/tasks.js';
+import { upsertAlert, upsertAlerts, ackAlert, snoozeAlert, visibleAlerts, upcomingEntries, removeSourceAlerts } from '../../js/alerts.js';
+import { selectTodayTasks, uniqueTaskById } from '../../js/tasks.js';
 import { canCompleteFocusTask, completeFocusTask, disarmFocusTasks } from '../../js/focus-task.js';
 import { upsertNote, upsertLink, deleteNote, deleteLink, reorderLink, selectWorkspaceView, previewNoteBody } from '../../js/workspace.js';
 import {
@@ -29,7 +26,7 @@ import { INPUT_RULES, inRange } from '../../js/input-rules.js';
 const RAIL_COLLAPSED_KEY = 'lime-rail-collapsed-v2';
 const BLOCKS_LAYOUT_KEY = 'lime-blocks-layout-v2';
 const STANDUP_DRAFT_KEY = 'lime-standup-draft-v1';
-const EXT_STORAGE_KEY = 'lime-workbench-ext-v1';
+const FOCUS_CHECKPOINT_MS = 30_000;
 
 export const DEFAULT_BLOCKS = [
   { id: 'matrix', title: '四象限优先级矩阵', span: 8, widget: 'tasks' },
@@ -81,15 +78,17 @@ export function useWorkbench() {
   // Below 45% the glass stops guaranteeing readable text on the saturated presets.
   if (appearance.opacity < 0.45) appearance.opacity = 0.45;
   const storageBlocked = ref(Boolean(store.readError));
+  const replacementRevision = ref(0);
   const nowTick = ref(Date.now());
   const minuteTick = ref(Date.now());
-  const currentPage = ref(new URLSearchParams(location.search).get('page') || 'home');
-  if (!PAGE_LABELS[currentPage.value]) currentPage.value = 'home';
+  const pageFromUrl = () => new URLSearchParams(location.search).get('page');
+  const validPage = name => Object.hasOwn(PAGE_LABELS, name) ? name : 'home';
+  const currentPage = ref(validPage(pageFromUrl()));
   function syncDocumentTitle() {
     document.title = `${workspaceNameOf(state.settings)} · ${PAGE_LABELS[currentPage.value] || '今天'}`;
   }
   syncDocumentTitle();
-  watch(currentPage, syncDocumentTitle);
+  watch([currentPage, () => state.settings.workspaceName], syncDocumentTitle);
 
   // 侧边栏状态（极简悬浮可折叠岛 + 移动端隐藏式抽屉）
   const railCollapsed = ref(false);
@@ -114,75 +113,19 @@ export function useWorkbench() {
     try { localStore.setItem(RAIL_COLLAPSED_KEY, String(railCollapsed.value)); } catch { /* ignore */ }
   }
 
-  // 扩展存储状态（子任务清单、周期性任务规则、月度预算水位线、历史日报归档、独立模块显隐、默认休息时长、月度账单确认状态）
-  function cleanExtState() {
-    return {
-      monthlyBudget: 3000,
-      breakMinutes: 5,
-      subtasks: {},
-      recurrence: {},
-      reportArchive: [],
-      hiddenBlocks: [],
-      confirmedMonthlyBills: {},
-      skippedMonthlyBills: {}
-    };
-  }
-  function loadExtState() {
-    const fallback = cleanExtState();
-    try {
-      const parsed = JSON.parse(localStore.getItem(EXT_STORAGE_KEY) || '{}');
-      if (!parsed || typeof parsed !== 'object') return fallback;
-      const budget = Number(parsed.monthlyBudget);
-      const bMins = Number(parsed.breakMinutes);
-      return {
-        monthlyBudget: Number.isFinite(budget) && budget >= 100 && budget <= 10_000_000 ? budget : 3000,
-        breakMinutes: Number.isInteger(bMins) && bMins >= 1 && bMins <= 120 ? bMins : 5,
-        subtasks: parsed.subtasks && typeof parsed.subtasks === 'object' && !Array.isArray(parsed.subtasks) ? parsed.subtasks : {},
-        recurrence: parsed.recurrence && typeof parsed.recurrence === 'object' && !Array.isArray(parsed.recurrence) ? parsed.recurrence : {},
-        reportArchive: Array.isArray(parsed.reportArchive) ? parsed.reportArchive.slice(0, 60).map(item => ({
-          ...item,
-          doneCount: Number(item?.doneCount ?? item?.stats?.done) || 0,
-          doingCount: Number(item?.doingCount ?? item?.stats?.doing) || 0,
-          focusMinutes: Number(item?.focusMinutes ?? item?.stats?.focus) || 0,
-          stats: {
-            done: Number(item?.stats?.done ?? item?.doneCount) || 0,
-            doing: Number(item?.stats?.doing ?? item?.doingCount) || 0,
-            focus: Number(item?.stats?.focus ?? item?.focusMinutes) || 0
-          }
-        })) : [],
-        hiddenBlocks: Array.isArray(parsed.hiddenBlocks) ? parsed.hiddenBlocks.filter(x => typeof x === 'string') : [],
-        confirmedMonthlyBills: parsed.confirmedMonthlyBills && typeof parsed.confirmedMonthlyBills === 'object' ? parsed.confirmedMonthlyBills : {},
-        skippedMonthlyBills: parsed.skippedMonthlyBills && typeof parsed.skippedMonthlyBills === 'object' ? parsed.skippedMonthlyBills : {}
-      };
-    } catch {
-      return fallback;
-    }
-  }
-  const extState = reactive(loadExtState());
-  function saveExtState() {
-    try {
-      localStore.setItem(EXT_STORAGE_KEY, JSON.stringify({
-        monthlyBudget: extState.monthlyBudget,
-        breakMinutes: extState.breakMinutes,
-        subtasks: extState.subtasks,
-        recurrence: extState.recurrence,
-        reportArchive: extState.reportArchive.slice(0, 60),
-        hiddenBlocks: extState.hiddenBlocks,
-        confirmedMonthlyBills: extState.confirmedMonthlyBills,
-        skippedMonthlyBills: extState.skippedMonthlyBills
-      }));
-    } catch { /* ignore */ }
-  }
+  const extensions = createExtensionStore(localStore);
+  const extState = reactive({ ...extensions.current });
 
   const breakMinutes = computed(() => extState.breakMinutes || 5);
-  function setBreakMinutes(rawMins) {
+  function setBreakMinutes(rawMins, workSettings = null) {
     const mins = Math.round(Number(rawMins) || 0);
     if (!Number.isInteger(mins) || mins < 1 || mins > 120) {
       showToast('休息时长需设置在 1–120 分钟之间');
       return false;
     }
-    extState.breakMinutes = mins;
-    saveExtState();
+    if (workSettings) Object.assign(state.settings, workSettings);
+    if (!persist(workSettings ? state : null, { breakMinutes: mins })) return false;
+    if (workSettings) return true;
     showToast(`默认休息时长已设为 ${mins} 分钟`);
     return true;
   }
@@ -213,7 +156,10 @@ export function useWorkbench() {
   function persistBlocksLayout() {
     try {
       localStore.setItem(BLOCKS_LAYOUT_KEY, JSON.stringify(blocks.value.map(b => ({ id: b.id, span: b.span }))));
-    } catch { /* ignore */ }
+    } catch {
+      blocks.value = loadSavedBlocks();
+      showToast('看板布局保存失败，请检查本地存储');
+    }
   }
   function isBlockVisible(blockOrId) {
     const block = typeof blockOrId === 'string'
@@ -247,28 +193,23 @@ export function useWorkbench() {
     const block = blocks.value.find(b => b.id === blockId);
     if (!block) return;
     const currentlyVisible = isBlockVisible(block);
-    if (currentlyVisible) {
-      if (!extState.hiddenBlocks.includes(block.id)) {
-        extState.hiddenBlocks = [...extState.hiddenBlocks, block.id];
-      }
-    } else {
-      extState.hiddenBlocks = extState.hiddenBlocks.filter(id => id !== block.id);
-      if (block.widget && appearance.widgets?.[block.widget] === false) {
-        updateAppearance({
-          widgets: { ...appearance.widgets, [block.widget]: true }
-        });
-      }
+    const hiddenBlocks = currentlyVisible
+      ? [...extState.hiddenBlocks, block.id]
+      : extState.hiddenBlocks.filter(id => id !== block.id);
+    if (!persist(null, { hiddenBlocks })) return;
+    if (!currentlyVisible && block.widget && appearance.widgets?.[block.widget] === false) {
+      updateAppearance({ widgets: { ...appearance.widgets, [block.widget]: true } });
     }
-    saveExtState();
   }
   function resetBlocksLayout() {
+    if (!persist(null, { hiddenBlocks: [] })) return;
+    try { localStore.removeItem(BLOCKS_LAYOUT_KEY); } catch {
+      showToast('看板布局重置失败，请检查本地存储');
+      return;
+    }
     blocks.value = DEFAULT_BLOCKS.map(b => ({ ...b }));
-    extState.hiddenBlocks = [];
-    saveExtState();
-    try { localStore.removeItem(BLOCKS_LAYOUT_KEY); } catch { /* ignore */ }
     const allTrue = Object.fromEntries(WIDGET_NAMES.map(name => [name, true]));
-    updateAppearance({ widgets: allTrue });
-    showToast('已恢复默认看板布局');
+    if (updateAppearance({ widgets: allTrue })) showToast('已恢复默认看板布局');
   }
 
   // 跨页快捷预填状态与日报草稿持久化
@@ -283,8 +224,8 @@ export function useWorkbench() {
     try {
       const parsed = JSON.parse(localStore.getItem(STANDUP_DRAFT_KEY) || '{}');
       return {
-        blockers: typeof parsed.blockers === 'string' ? parsed.blockers.slice(0, 300) : '',
-        highlights: typeof parsed.highlights === 'string' ? parsed.highlights.slice(0, 300) : ''
+        blockers: typeof parsed.blockers === 'string' ? parsed.blockers : '',
+        highlights: typeof parsed.highlights === 'string' ? parsed.highlights : ''
       };
     } catch {
       return { blockers: '', highlights: '' };
@@ -293,11 +234,13 @@ export function useWorkbench() {
   const standupDraft = reactive(loadStandupDraft());
   watch(standupDraft, val => {
     try {
-      localStore.setItem(STANDUP_DRAFT_KEY, JSON.stringify({
-        blockers: String(val.blockers || '').slice(0, 300),
-        highlights: String(val.highlights || '').slice(0, 300)
-      }));
-    } catch { /* ignore */ }
+      if (!val.blockers && !val.highlights) {
+        localStore.removeItem(STANDUP_DRAFT_KEY);
+        return;
+      }
+      // Preserve the full text, including accepted AI suggestions beyond the typing limits.
+      localStore.setItem(STANDUP_DRAFT_KEY, JSON.stringify({ blockers: val.blockers, highlights: val.highlights }));
+    } catch { showToast('日报草稿未能保存，请先复制内容'); }
   }, { deep: true });
 
   // 通用剪贴板复制工具
@@ -316,9 +259,10 @@ export function useWorkbench() {
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
+      try {
+        ta.select();
+        if (!document.execCommand('copy')) throw new Error('Copy was rejected');
+      } finally { ta.remove(); }
       showToast('已复制到剪贴板');
       return true;
     } catch {
@@ -376,58 +320,108 @@ export function useWorkbench() {
     pendingUndoFn = fn;
     undoVisible.value = true;
     clearTimeout(undoTimer);
-    undoTimer = setTimeout(() => { undoVisible.value = false; pendingUndoFn = null; }, 6500);
+    undoTimer = setTimeout(cancelUndo, 6500);
   }
-  function triggerUndo() {
-    if (pendingUndoFn) pendingUndoFn();
+  function cancelUndo() {
     pendingUndoFn = null;
     undoVisible.value = false;
     clearTimeout(undoTimer);
   }
+  function triggerUndo() {
+    const undo = pendingUndoFn;
+    cancelUndo();
+    undo?.();
+  }
 
-  // 持久化保存
+  function restoreRow(list, index, row) {
+    if (list.some(item => item.id === row.id)) return false;
+    list.splice(Math.min(index, list.length), 0, row);
+    return true;
+  }
+
+  // Main changes are optimistic; extensions are staged and adopted only after both writes.
+  let retryBackgroundAt = 0;
   function save() {
+    return persist(state);
+  }
+  function persist(candidate, patch = null, { replacement = false, reset = false, checkRelated = false } = {}) {
     try {
-      // 清理遗留的独立 logo 模式，始终以个人头像/默认青柠为准
-      if (state.settings.logoMode === 'custom') {
-        state.settings.logoMode = 'default';
+      if (!replacement && store.readError) throw store.readError;
+      // A missing patch can itself be stale (e.g. a different tab just enabled recurrence).
+      if (checkRelated && !patch) extensions.assertUnchanged();
+      if (checkRelated && !candidate) store.assertUnchanged();
+      const writeMain = () => {
+        if (!candidate) return;
+        if (replacement) return store.writeReplacement(candidate);
+        if (candidate.settings.logoMode === 'custom') candidate.settings.logoMode = 'default';
+        store.write(toRaw(candidate));
+      };
+      if (patch || reset) {
+        extensions.write(patch, writeMain, reset);
+        Object.assign(extState, extensions.current);
+      } else {
+        writeMain();
       }
-      store.write(JSON.parse(JSON.stringify(state)));
-      storageBlocked.value = false;
+      if (replacement) {
+        cancelUndo();
+        Object.assign(state, candidate);
+        replacementRevision.value++;
+      }
+      if (candidate) {
+        retryBackgroundAt = 0;
+        storageBlocked.value = false;
+      }
       return true;
     } catch (error) {
-      const rolled = store.rollback();
-      Object.assign(state, rolled);
-      // A multi-tab conflict is recoverable (reload / retry); a read-only store or a full quota
-      // is not, and needs a persistent banner rather than a 2.2s toast.
-      if (!store.canWrite || error?.name === 'QuotaExceededError' ||
-        error?.name === 'NS_ERROR_DOM_QUOTA_REACHED') storageBlocked.value = true;
+      if ((candidate && !replacement) || error?.code === 'STORAGE_CONFLICT') Object.assign(state, store.rollback());
+      if (error?.code === 'STORAGE_CONFLICT' || store.readError) cancelUndo();
+      if (patch || reset || error?.code === 'STORAGE_CONFLICT') refreshExtensions();
+      const quota = ['QuotaExceededError', 'NS_ERROR_DOM_QUOTA_REACHED'].includes(error?.name);
+      if (quota) retryBackgroundAt = Date.now() + FOCUS_CHECKPOINT_MS;
+      if (!store.canWrite || quota) storageBlocked.value = true;
       const message = String(error?.message || '');
-      showToast(message.startsWith('Invalid backup:')
-        ? '数据超出可保存上限或格式异常，请先导出并清理记录'
-        : (message || '保存失败：本地存储空间不足或受限'));
+      if (quota) showToast('保存失败：本地存储空间不足，请先导出并清理记录');
+      else if (message.startsWith('Invalid backup:')) showToast('数据超出可保存上限或格式异常，请先导出并清理记录');
+      else showToast(message || '保存失败：本地存储空间不足或受限');
       return false;
     }
+  }
+
+  function refreshExtensions() {
+    try { extensions.refresh(); } catch { showToast('无法同步扩展记录，请检查本地存储'); }
+    Object.assign(extState, extensions.current);
+    if (extensions.blocked && store.canWrite) showToast('扩展记录无法读取，已保留原数据，主记录仍可用');
   }
 
   // Another tab is the writer: adopt its record instead of keeping a stale snapshot, which
   // otherwise turns the next local save into a STORAGE_CONFLICT and discards the local action.
   function refreshFromStorage() {
     try {
-      const latest = store.refresh();
+      const latest = store.refresh({ onlyChanged: true });
       if (store.readError) {
         storageBlocked.value = true;
         return;
       }
+      if (!latest) return;
+      cancelUndo();
       Object.assign(state, latest);
-    } catch { /* storage unavailable; keep the current view */ }
+      storageBlocked.value = false;
+    } catch { storageBlocked.value = true; }
   }
   window.addEventListener('storage', event => {
-    if (event.key === STORAGE_KEY) refreshFromStorage();
+    if (event.storageArea && event.storageArea !== localStore) return;
+    if (event.key === STORAGE_KEY || event.key === null) refreshFromStorage();
+    if (event.key === EXT_STORAGE_KEY || event.key === null) refreshExtensions();
+    if (event.key === BLOCKS_LAYOUT_KEY || event.key === null) blocks.value = loadSavedBlocks();
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshFromStorage();
+    if (!document.hidden) {
+      refreshFromStorage();
+      refreshExtensions();
+    }
+    checkpointFocus(Date.now(), true);
   });
+  window.addEventListener('pagehide', () => checkpointFocus(Date.now(), true));
 
   // 主题与外观同步
   function syncThemeDOM() {
@@ -439,29 +433,35 @@ export function useWorkbench() {
     document.body.dataset.theme = dark ? 'dark' : '';
     // The bar colour used to be written here as a literal pair, which drifted from base.css and
     // only refreshed the first meta tag. applyAppearance() now owns that write.
-    applyAppearance(JSON.parse(JSON.stringify(appearance)));
+    applyAppearance(toRaw(appearance));
   }
 
   function updateAppearance(patch) {
     if (patch.opacity !== undefined) {
       patch = { ...patch, opacity: Math.max(0.45, Number(patch.opacity) || 0.45) };
     }
-    Object.assign(appearance, patch);
-    // 强制保持运动开启（移除右上角暂停动态媒体开关后不再锁死动画）
-    appearance.motion = 'system';
+    const next = { ...toRaw(appearance), ...patch, motion: 'system' };
+    if (!saveAppearance(next)) {
+      showToast('外观保存失败，请检查存储空间或恢复默认外观');
+      return false;
+    }
+    Object.assign(appearance, next);
     syncThemeDOM();
-    saveAppearance(JSON.parse(JSON.stringify(appearance)));
+    return true;
   }
 
   function toggleDarkTheme() {
     const isDark = document.documentElement.dataset.theme === 'dark';
     const next = isDark ? 'light' : 'dark';
-    updateAppearance({ theme: next });
+    if (!updateAppearance({ theme: next })) return;
     try { localStore.setItem('lime-theme', next); } catch { /* ignore */ }
   }
 
   function resetAppearanceToDefault() {
-    resetAppearance();
+    if (!resetAppearance()) {
+      showToast('默认外观保存失败，请检查本地存储');
+      return false;
+    }
     Object.assign(appearance, defaultAppearance());
     syncThemeDOM();
   }
@@ -490,7 +490,7 @@ export function useWorkbench() {
   let pendingNavigation = null;
 
   function goto(page, filter = null) {
-    const target = PAGE_LABELS[page] ? page : 'home';
+    const target = validPage(page);
     if (filter) todoFilter.value = filter;
 
     // A navigation during an in-flight transition must not call commitPage(): the running
@@ -529,6 +529,7 @@ export function useWorkbench() {
   // 日期与统计计算属性（按分钟级更新，避免每秒触发全量图表与列表重算）
   const nowDate = computed(() => new Date(minuteTick.value));
   const todayStr = computed(() => todayKey(nowDate.value));
+  const todayDate = computed(() => new Date(`${todayStr.value}T12:00:00`));
 
   const greetingText = computed(() => {
     const h = nowDate.value.getHours();
@@ -555,8 +556,13 @@ export function useWorkbench() {
     state.settings.stepGoal ? Math.min(100, Math.round((stepsToday.value / state.settings.stepGoal) * 100)) : 0
   );
 
-  const studyTodayMinutes = computed(() => Math.floor((state.study[todayStr.value] || 0) / 60));
-  const studyPercent = computed(() => Math.min(100, Math.round(((state.study[todayStr.value] || 0) / 3600) * 100)));
+  const liveCredits = computed(() => state.focus.running ? settleFocus(state.focus, nowTick.value).dayCredits : {});
+  function studySecondsOn(day) {
+    return (state.study[day] || 0) + (liveCredits.value[day] || 0);
+  }
+  const studyTodaySeconds = computed(() => studySecondsOn(todayStr.value));
+  const studyTodayMinutes = computed(() => Math.floor(studyTodaySeconds.value / 60));
+  const studyPercent = computed(() => Math.min(100, Math.round((studyTodaySeconds.value / 3600) * 100)));
 
   function timeMinutes(value) {
     const [h, m] = String(value || '').split(':').map(Number);
@@ -706,7 +712,7 @@ export function useWorkbench() {
     };
   });
 
-  const currentMonthSummary = computed(() => monthSummary(state.ledger, nowDate.value));
+  const currentMonthSummary = computed(() => monthSummary(state.ledger, todayDate.value));
 
   const rhythmStats = computed(() => {
     const now = nowDate.value;
@@ -728,19 +734,22 @@ export function useWorkbench() {
     return { sportCount, studyTotalMin, doneCount, dailyStudy };
   });
 
-  // 辅助生成真实 ID
+  // Keep the high-water mark even while a removed row is waiting for undo. Imported
+  // templates can also have string IDs; never let one of those turn a new ID into NaN.
+  let lastId = 0;
   function nextId() {
-    const latest = Math.max(
-      0,
-      ...state.todos.map(x => x.id),
-      ...state.ledger.map(x => x.id),
-      ...state.sport.map(x => x.id)
-    );
-    return Math.max(Date.now(), latest + 1);
+    const raw = toRaw(state);
+    const records = [raw.todos, raw.ledger, raw.sport, raw.habits, raw.notes, raw.links, raw.settings.ledgerTemplates,
+      raw.settings.workTemplates, raw.settings.workSchedule];
+    let id = Math.max(Date.now(), lastId + 1);
+    while (records.some(list => list?.some(row => Number(row.id) === id))) id++;
+    return (lastId = id);
   }
 
+  let lastReminderId = 0;
   function uniqueReminderId(prefix) {
-    const base = `${prefix}-${Date.now()}`;
+    lastReminderId = Math.max(lastReminderId + 1, Date.now());
+    const base = `${prefix}-${lastReminderId}`;
     let id = base, idx = 1;
     while (state.reminders.some(r => r.id === id) || state.pendingAlerts.some(a => a.sourceId === id)) {
       id = `${base}-${idx++}`;
@@ -749,14 +758,31 @@ export function useWorkbench() {
   }
 
   // 任务操作
+  // Main-only imports can leave companion data for a task that is no longer in the list.
+  function nextTaskId() {
+    const maps = [extState.subtasks, extState.recurrence, extState.monthlyAnchors, extState.successors];
+    const successors = new Set(Object.values(toRaw(extState.successors)));
+    let id = nextId();
+    while (successors.has(id) || maps.some(map => Object.hasOwn(map, id))) id = nextId();
+    return id;
+  }
+
+  function taskForEdit(id) {
+    const task = uniqueTaskById(state.todos, Number(id));
+    if (!task) showToast('任务不存在或编号重复，请先核对记录');
+    return task;
+  }
+
   function syncTaskReminder(task) {
-    const previous = state.reminders.find(r => String(r.taskId) === String(task.id));
+    const removed = state.reminders.filter(r => r.taskId === task.id);
+    const previous = removed[0];
     const sameTime = previous && !task.done && previous.date === task.date && previous.time === task.time;
-    const removed = state.reminders.filter(r => String(r.taskId) === String(task.id));
-    if (!sameTime) {
-      for (const r of removed) state.pendingAlerts = removeSourceAlerts(state.pendingAlerts, 'reminder', r.id);
+    if (removed.length) {
+      const sources = new Set(removed.map(r => r.id));
+      if (sameTime) sources.delete(previous.id);
+      if (sources.size) state.pendingAlerts = state.pendingAlerts.filter(a => a.sourceKind !== 'reminder' || !sources.has(a.sourceId));
+      state.reminders = state.reminders.filter(r => r.taskId !== task.id);
     }
-    state.reminders = state.reminders.filter(r => String(r.taskId) !== String(task.id));
     if (task.done || !task.date || !task.time) return '';
     if (state.reminders.length >= COLLECTION_LIMITS.reminders) return '任务已保存，但提醒数量已达上限';
     try {
@@ -795,7 +821,7 @@ export function useWorkbench() {
       return null;
     }
     const task = {
-      id: nextId(),
+      id: nextTaskId(),
       text,
       done: false,
       date,
@@ -805,20 +831,14 @@ export function useWorkbench() {
       tag
     };
     state.todos.unshift(task);
-    if (Array.isArray(opts.subtasks) && opts.subtasks.length) {
-      setSubtasks(task.id, opts.subtasks);
-    }
-    if (opts.recurrence && opts.recurrence !== 'none') {
-      setTaskRecurrence(task.id, opts.recurrence);
-    }
     const warn = syncTaskReminder(task);
-    if (!save()) return null;
+    if (!persist(state, taskExtras(task.id, opts), { checkRelated: true })) return null;
     if (warn) showToast(warn);
     return task;
   }
 
   function updateTodo(id, patch) {
-    const task = state.todos.find(t => String(t.id) === String(id));
+    const task = taskForEdit(id);
     if (!task) return false;
     const title = (patch.text ?? task.text).trim();
     const tag = (patch.tag ?? task.tag).trim() || '个人计划';
@@ -827,6 +847,7 @@ export function useWorkbench() {
       return false;
     }
     const nextDate = patch.date !== undefined ? patch.date : task.date;
+    const moved = nextDate !== task.date;
     const nextTime = nextDate ? (patch.time !== undefined ? patch.time : task.time) : '';
     if (patch.time && !nextDate) {
       showToast('设置具体时间时需选择日期');
@@ -840,14 +861,8 @@ export function useWorkbench() {
       priority: patch.priority || task.priority,
       tag
     });
-    if (Array.isArray(patch.subtasks)) {
-      setSubtasks(task.id, patch.subtasks);
-    }
-    if (patch.recurrence !== undefined) {
-      setTaskRecurrence(task.id, patch.recurrence);
-    }
     const warn = syncTaskReminder(task);
-    if (!save()) return false;
+    if (!persist(state, taskExtras(task.id, patch, moved), { checkRelated: true })) return false;
     if (warn) showToast(warn);
     return true;
   }
@@ -857,24 +872,47 @@ export function useWorkbench() {
     const key = String(taskId);
     return Array.isArray(extState.subtasks[key]) ? extState.subtasks[key] : [];
   }
-  function setSubtasks(taskId, items) {
-    const key = String(taskId);
-    const cleaned = (Array.isArray(items) ? items : [])
-      .map((item, idx) => ({
-        id: item.id || `${Date.now()}-${idx}`,
-        text: String(item.text || '').trim().slice(0, 120),
-        done: Boolean(item.done)
-      }))
+  function cleanSubtasks(items) {
+    const used = new Set();
+    return items
+      .map((item, idx) => {
+        let id = item.id || `${Date.now()}-${idx}`;
+        while (used.has(String(id))) id = `${id}-${idx}`;
+        used.add(String(id));
+        return { id, text: String(item.text || '').trim().slice(0, 120), done: Boolean(item.done) };
+      })
       .filter(item => item.text.length > 0)
       .slice(0, 20);
-    if (cleaned.length) {
-      extState.subtasks = { ...extState.subtasks, [key]: cleaned };
-    } else {
-      const next = { ...extState.subtasks };
-      delete next[key];
-      extState.subtasks = next;
+  }
+
+  // Stage only changed maps. Keep the original monthly day independently of the visible
+  // date, so clamping Jan 31 to Feb 28 does not turn the next occurrence into Mar 28.
+  function taskExtras(id, { subtasks, recurrence, anchor }, moved = false) {
+    const patch = {};
+    const set = (field, value) => {
+      if (value === extState[field][id]) return;
+      const map = { ...toRaw(extState[field]) };
+      if (value === undefined) delete map[id];
+      else map[id] = value;
+      patch[field] = map;
+    };
+    if (Array.isArray(subtasks)) {
+      const next = cleanSubtasks(subtasks);
+      set('subtasks', next.length ? next : undefined);
     }
-    saveExtState();
+    if (recurrence !== undefined) {
+      const repeat = ['daily', 'weekday', 'weekly', 'monthly'].includes(recurrence);
+      set('recurrence', repeat ? recurrence : undefined);
+    }
+    if (moved || (recurrence !== undefined && recurrence !== 'monthly')) set('monthlyAnchors', undefined);
+    else if (anchor) set('monthlyAnchors', anchor);
+    return Object.keys(patch).length ? patch : null;
+  }
+  function setSubtasks(taskId, items) {
+    const task = taskForEdit(taskId);
+    if (!task || !Array.isArray(items)) return false;
+    const patch = taskExtras(task.id, { subtasks: items });
+    return !patch || persist(null, patch, { checkRelated: true });
   }
   function addSubtask(taskId, rawText) {
     const text = String(rawText || '').trim().slice(0, 120);
@@ -884,17 +922,16 @@ export function useWorkbench() {
       showToast('单个任务最多添加 20 项子步骤');
       return false;
     }
-    setSubtasks(taskId, [...current, { id: `sub-${Date.now()}-${current.length}`, text, done: false }]);
-    return true;
+    return setSubtasks(taskId, [...current, { text, done: false }]);
   }
   function toggleSubtask(taskId, subId) {
     const current = getSubtasks(taskId);
     const updated = current.map(s => String(s.id) === String(subId) ? { ...s, done: !s.done } : s);
-    setSubtasks(taskId, updated);
+    return setSubtasks(taskId, updated);
   }
   function removeSubtask(taskId, subId) {
     const current = getSubtasks(taskId);
-    setSubtasks(taskId, current.filter(s => String(s.id) !== String(subId)));
+    return setSubtasks(taskId, current.filter(s => String(s.id) !== String(subId)));
   }
 
   const RECURRENCE_LABELS = {
@@ -909,17 +946,12 @@ export function useWorkbench() {
     return ['daily', 'weekday', 'weekly', 'monthly'].includes(freq) ? freq : 'none';
   }
   function setTaskRecurrence(taskId, freq) {
-    const key = String(taskId);
-    if (['daily', 'weekday', 'weekly', 'monthly'].includes(freq)) {
-      extState.recurrence = { ...extState.recurrence, [key]: freq };
-    } else {
-      const next = { ...extState.recurrence };
-      delete next[key];
-      extState.recurrence = next;
-    }
-    saveExtState();
+    const task = taskForEdit(taskId);
+    if (!task) return false;
+    const patch = taskExtras(task.id, { recurrence: freq });
+    return !patch || persist(null, patch, { checkRelated: true });
   }
-  function computeNextRecurrenceDate(baseDateStr, freq) {
+  function computeNextRecurrenceDate(baseDateStr, freq, anchor) {
     const base = /^\d{4}-\d{2}-\d{2}$/.test(String(baseDateStr))
       ? new Date(`${baseDateStr}T09:00:00`)
       : new Date(nowDate.value);
@@ -933,7 +965,9 @@ export function useWorkbench() {
     } else if (freq === 'weekly') {
       next.setDate(next.getDate() + 7);
     } else if (freq === 'monthly') {
-      next.setMonth(next.getMonth() + 1);
+      next.setMonth(next.getMonth() + 1, 1);
+      const last = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+      next.setDate(Math.min(anchor ?? base.getDate(), last));
     }
     return todayKey(next);
   }
@@ -996,86 +1030,119 @@ export function useWorkbench() {
   }
 
   function toggleTodo(id) {
-    const task = state.todos.find(t => String(t.id) === String(id));
-    if (!task) return;
+    const task = taskForEdit(id);
+    if (!task) return false;
     task.done = !task.done;
     if (task.done) task.completedAt = Date.now();
     else delete task.completedAt;
-    syncTaskReminder(task);
-    if (task.done) {
-      const disarmed = disarmFocusTasks(JSON.parse(JSON.stringify(state)), [task.id]);
-      state.focus = disarmed.focus;
-      state.pendingAlerts = disarmed.pendingAlerts;
-      // 若配置了周期重复规则，自动生成下一周期的任务实例
-      const freq = getTaskRecurrence(task.id);
-      if (freq !== 'none' && state.todos.length < COLLECTION_LIMITS.todos) {
-        const nextDate = computeNextRecurrenceDate(task.date || todayStr.value, freq);
-        const exists = state.todos.some(t => !t.done && t.text === task.text && t.date === nextDate);
-        if (!exists) {
-          const nextTask = {
-            id: nextId(),
-            text: task.text,
-            done: false,
-            date: nextDate,
-            time: task.time || '',
-            timed: Boolean(nextDate && task.time),
-            priority: task.priority || 'medium',
-            tag: task.tag || '个人计划'
-          };
-          state.todos.unshift(nextTask);
-          syncTaskReminder(nextTask);
-          setTaskRecurrence(nextTask.id, freq);
-          const subs = getSubtasks(task.id);
-          if (subs.length) {
-            setSubtasks(nextTask.id, subs.map(s => ({ ...s, done: false })));
-          }
-          showToast(`已完成，并自动排入下一周期（${nextDate}）`);
-        }
+    const warning = syncTaskReminder(task);
+    if (task.done) return finishTask(task);
+    if (!save()) return false;
+    if (warning) showToast(warning);
+    return true;
+  }
+
+  function disarm(ids) {
+    const { focus, pendingAlerts } = disarmFocusTasks(state, ids);
+    state.focus = focus;
+    state.pendingAlerts = pendingAlerts;
+  }
+
+  // Checkbox and focus notification share a single commit and recurrence path.
+  function finishTask(task, message = '') {
+    disarm([task.id]);
+    const recurrence = getTaskRecurrence(task.id);
+    let patch = null;
+    if (recurrence !== 'none') {
+      const base = task.date || todayStr.value;
+      const saved = extState.monthlyAnchors[task.id];
+      const anchor = Number.isInteger(saved) && saved >= 1 && saved <= 31 ? saved : Number(base.slice(-2));
+      const date = computeNextRecurrenceDate(base, recurrence, anchor);
+      // Completing a reopened occurrence must not create a second successor. Titles are not IDs.
+      const exists = uniqueTaskById(state.todos, extState.successors[task.id]);
+      if (!exists && state.todos.length >= COLLECTION_LIMITS.todos) {
+        message = '任务已完成，但列表已满，未创建下一周期';
+      } else if (!exists) {
+        const next = { id: nextTaskId(), text: task.text, done: false, date,
+          time: task.time || '', timed: Boolean(task.time), priority: task.priority, tag: task.tag };
+        state.todos.unshift(next);
+        const subtasks = getSubtasks(task.id).map(item => ({ ...item, done: false }));
+        patch = taskExtras(next.id, { recurrence, subtasks, anchor: recurrence === 'monthly' ? anchor : undefined });
+        patch.successors = { ...toRaw(extState.successors), [task.id]: next.id };
+        message = syncTaskReminder(next) || `已完成，并自动排入下一周期（${date}）`;
       }
     }
-    save();
+    if (!persist(state, patch, { checkRelated: true })) return false;
+    if (message) showToast(message);
+    return true;
   }
 
   function deleteTodo(id) {
     const idx = state.todos.findIndex(t => String(t.id) === String(id));
     if (idx < 0) return false;
-    const removed = { ...state.todos[idx] };
-    const savedSubs = getSubtasks(id);
-    const savedFreq = getTaskRecurrence(id);
-    state.todos.splice(idx, 1);
-    setSubtasks(id, []);
-    setTaskRecurrence(id, 'none');
-    const linked = state.reminders.filter(r => String(r.taskId) === String(id));
-    state.reminders = state.reminders.filter(r => String(r.taskId) !== String(id));
-    for (const r of linked) state.pendingAlerts = removeSourceAlerts(state.pendingAlerts, 'reminder', r.id);
-    const disarmed = disarmFocusTasks(JSON.parse(JSON.stringify(state)), [removed.id]);
-    state.focus = disarmed.focus;
-    state.pendingAlerts = disarmed.pendingAlerts;
-    if (!save()) return false;
-    showUndo(`已删除任务「${removed.text}」`, () => {
-      state.todos.splice(Math.min(idx, state.todos.length), 0, removed);
-      for (const r of linked) state.reminders.push(r);
-      if (savedSubs.length) setSubtasks(removed.id, savedSubs);
-      if (savedFreq !== 'none') setTaskRecurrence(removed.id, savedFreq);
-      save();
-      showToast('已恢复任务');
-    });
-    return true;
+    return removeTasks((_, index) => index === idx, `已删除任务「${state.todos[idx].text}」`);
   }
 
   function clearCompletedTodos() {
-    const completed = state.todos.filter(t => t.done);
-    if (!completed.length) {
-      showToast('没有可清理的已完成任务');
-      return;
-    }
-    const snapshot = [...state.todos];
-    state.todos = state.todos.filter(t => !t.done);
-    if (!save()) return;
-    showUndo(`已清理 ${completed.length} 项已完成任务`, () => {
-      state.todos = snapshot;
-      save();
+    return removeTasks(task => task.done);
+  }
+
+  function removeTasks(matches, message) {
+    const removed = [];
+    const kept = state.todos.filter((task, index) => {
+      if (!matches(task, index)) return true;
+      removed.push({ index, task });
+      return false;
     });
+    if (!removed.length) {
+      showToast('没有可清理的已完成任务');
+      return false;
+    }
+    const ids = new Set(removed.map(({ task }) => task.id));
+    if (ids.size !== removed.length || kept.some(task => ids.has(task.id))) {
+      showToast('存在编号重复的任务，未删除，请先核对记录');
+      return false;
+    }
+    state.todos = kept;
+    const linked = state.reminders.filter(r => ids.has(r.taskId));
+    const sources = new Set(linked.map(r => r.id));
+    const alerts = new Map(state.pendingAlerts.filter(a => a.sourceKind === 'reminder' && sources.has(a.sourceId))
+      .map(a => [a.sourceId, a]));
+    state.reminders = state.reminders.filter(r => !ids.has(r.taskId));
+    state.pendingAlerts = state.pendingAlerts.filter(a => a.sourceKind !== 'reminder' || !sources.has(a.sourceId));
+    disarm(ids);
+    const patch = {}, extras = {};
+    for (const key of ['subtasks', 'recurrence', 'monthlyAnchors', 'successors']) {
+      const map = toRaw(extState[key]);
+      for (const id of ids) {
+        if (!Object.hasOwn(map, id)) continue;
+        (extras[key] ??= {})[id] = map[id];
+        patch[key] ??= { ...map };
+        delete patch[key][id];
+      }
+    }
+    const changed = Object.keys(patch).length > 0;
+    if (!persist(state, changed ? patch : null, { checkRelated: true })) return false;
+    showUndo(message || `已清理 ${removed.length} 项已完成任务`, () => {
+      const present = new Set(state.todos.map(t => t.id));
+      const restored = new Set();
+      for (const { index, task } of removed) {
+        if (present.has(task.id) || restored.has(task.id)) continue;
+        state.todos.splice(Math.min(index, state.todos.length), 0, task);
+        restored.add(task.id);
+      }
+      if (!restored.size) return;
+      for (const r of linked) {
+        if (restored.has(r.taskId)) restoreReminder(r, alerts.get(r.id));
+      }
+      const restore = {};
+      for (const [key, saved] of Object.entries(extras)) {
+        restore[key] = { ...toRaw(extState[key]) };
+        for (const id of restored) if (Object.hasOwn(saved, id)) restore[key][id] ??= saved[id];
+      }
+      if (persist(state, changed ? restore : null, { checkRelated: true })) showToast('已恢复任务');
+    });
+    return true;
   }
 
   // 饮水与步数
@@ -1296,7 +1363,7 @@ export function useWorkbench() {
     const clean = String(name || '').trim();
     const amt = Math.abs(Number(amount) || 0);
     if (!clean || !validateText(clean, TEXT_LIMITS.taskTag)) { showToast('模板名称无效'); return false; }
-    if (!amt || amt > 1_000_000) { showToast('模板金额需在 0.01–1000000 之间'); return false; }
+    if (amt < 0.01 || amt > 1_000_000) { showToast('模板金额需在 0.01–1000000 之间'); return false; }
     if ((state.settings.ledgerTemplates || []).length >= COLLECTION_LIMITS.ledgerTemplates) {
       showToast('固定账目模板最多保存 30 个'); return false;
     }
@@ -1307,8 +1374,7 @@ export function useWorkbench() {
       dayOfMonth: Math.min(31, Math.max(1, Number(dayOfMonth) || 1)), enabled: Boolean(enabled),
       lastPosted: '', reminderDays: Math.min(30, Math.max(0, Number(reminderDays) || 0))
     });
-    if (!save()) return false;
-    autoPostLedgerTemplates(true);
+    if (!saveLedgerTemplate()) return false;
     showToast('固定账目模板已保存');
     return true;
   }
@@ -1318,7 +1384,7 @@ export function useWorkbench() {
     if (!item) return false;
     const clean = String(name || '').trim();
     const amt = Math.abs(Number(amount) || 0);
-    if (!clean || !validateText(clean, TEXT_LIMITS.taskTag) || !amt || amt > 1_000_000) {
+    if (!clean || !validateText(clean, TEXT_LIMITS.taskTag) || amt < 0.01 || amt > 1_000_000) {
       showToast('模板名称或金额无效'); return false;
     }
     Object.assign(item, {
@@ -1328,8 +1394,7 @@ export function useWorkbench() {
       dayOfMonth: Math.min(31, Math.max(1, Number(dayOfMonth) || 1)), enabled: Boolean(enabled),
       reminderDays: Math.min(30, Math.max(0, Number(reminderDays) || 0))
     });
-    if (!save()) return false;
-    autoPostLedgerTemplates(true);
+    if (!saveLedgerTemplate()) return false;
     showToast('固定账目模板已更新');
     return true;
   }
@@ -1338,9 +1403,8 @@ export function useWorkbench() {
     const item = (state.settings.ledgerTemplates || []).find(t => String(t.id) === String(id));
     if (!item) return false;
     item.enabled = !item.enabled;
-    if (!save()) return false;
-    autoPostLedgerTemplates(true);
-    showToast(item.enabled ? '已启用自动记账' : '已暂停自动记账');
+    if (!saveLedgerTemplate()) return false;
+    showToast(item.enabled ? '已启用固定账目模板' : '已暂停固定账目模板');
     return true;
   }
 
@@ -1354,6 +1418,7 @@ export function useWorkbench() {
 
   function applyLedgerTemplate(template, date = todayKey()) {
     if (!template) return false;
+    if (template.frequency === 'monthly') return confirmMonthlyBill(template.id, date);
     return addLedgerRecord({
       type: template.type,
       amount: template.amount,
@@ -1363,29 +1428,23 @@ export function useWorkbench() {
     });
   }
 
-  function templateMatchesToday(template, date) {
-    const [year, month, day] = String(date).split('-').map(Number);
-    const weekday = new Date(year, month - 1, day).getDay();
-    if (template.frequency === 'daily') return true;
-    if (template.frequency === 'weekday') return weekday >= 1 && weekday <= 5;
-    if (template.frequency === 'monthly') {
-      const daysInMonth = new Date(year, month, 0).getDate();
-      return day === Math.min(template.dayOfMonth, daysInMonth);
-    }
-    return false;
+  function saveLedgerTemplate() {
+    stageDailyEntries();
+    return save();
   }
 
-  function autoPostLedgerTemplates(silent = false) {
-    const date = todayKey();
-    let posted = 0;
+  function stageDailyEntries() {
+    const now = new Date();
+    const date = todayKey(now);
+    const weekday = now.getDay() > 0 && now.getDay() < 6;
+    let posted = 0, changed = false;
     for (const template of state.settings.ledgerTemplates || []) {
-      // 每月固定支出/订阅改为生成待确认账单卡片，由用户点击确认后入账
-      if (template.frequency === 'monthly') continue;
-      if (!template.enabled || template.lastPosted === date || !templateMatchesToday(template, date)) continue;
-      const duplicate = state.ledger.some(r => r.date === date &&
+      if (!template.enabled || template.lastPosted === date) continue;
+      if (template.frequency !== 'daily' && !(weekday && template.frequency === 'weekday')) continue;
+      const duplicate = state.ledger.some(r => r.date === date && r.type === template.type &&
         Number(r.amount).toFixed(2) === Number(template.amount).toFixed(2) &&
         r.note === (template.note || template.name) && r.cat === template.cat);
-      if (duplicate) { template.lastPosted = date; continue; }
+      if (duplicate) { template.lastPosted = date; changed = true; continue; }
       if (state.ledger.length >= COLLECTION_LIMITS.ledger) break;
       state.ledger.unshift({
         id: nextId(), type: template.type, amount: template.amount,
@@ -1394,10 +1453,14 @@ export function useWorkbench() {
       template.lastPosted = date;
       posted += 1;
     }
-    if (posted) {
-      save();
-      if (!silent) showToast(`已自动记录 ${posted} 笔固定账目`);
-    }
+    return { posted, changed };
+  }
+
+  function autoPostLedgerTemplates(silent = false) {
+    if (!store.canWrite) return 0;
+    const { posted, changed } = stageDailyEntries();
+    if ((posted || changed) && !save()) return 0;
+    if (posted && !silent) showToast(`已自动记录 ${posted} 笔固定账目`);
     return posted;
   }
 
@@ -1413,33 +1476,22 @@ export function useWorkbench() {
   const pendingMonthlyBills = computed(() => {
     const currentMonth = todayStr.value.slice(0, 7); // YYYY-MM
     const todayDay = Number(todayStr.value.slice(8, 10)) || 1;
-    const confirmedIds = Array.isArray(extState.confirmedMonthlyBills?.[currentMonth])
-      ? extState.confirmedMonthlyBills[currentMonth].map(String)
-      : [];
-    const skippedIds = Array.isArray(extState.skippedMonthlyBills?.[currentMonth])
-      ? extState.skippedMonthlyBills[currentMonth].map(String)
-      : [];
+    const lastDay = new Date(todayDate.value.getFullYear(), todayDate.value.getMonth() + 1, 0).getDate();
+    const handled = new Set([...(extState.confirmedMonthlyBills[currentMonth] || []),
+      ...(extState.skippedMonthlyBills[currentMonth] || [])].map(String));
 
+    // Amount and note are not identities. Two subscriptions may be priced and named alike.
     return (state.settings.ledgerTemplates || [])
       .filter(t => t.frequency === 'monthly' && t.enabled)
-      .filter(t => {
-        const tid = String(t.id);
-        if (confirmedIds.includes(tid) || skippedIds.includes(tid)) return false;
-        if (t.lastPosted && String(t.lastPosted).startsWith(currentMonth)) return false;
-        const alreadyInLedger = state.ledger.some(r =>
-          r.date && r.date.startsWith(currentMonth) &&
-          Number(r.amount).toFixed(2) === Number(t.amount).toFixed(2) &&
-          r.note === (t.note || t.name)
-        );
-        return !alreadyInLedger;
-      })
+      .filter(t => !handled.has(String(t.id)) && !t.lastPosted?.startsWith(currentMonth))
       .map(t => {
-        const diff = t.dayOfMonth - todayDay;
+        const day = Math.min(t.dayOfMonth, lastDay);
+        const diff = day - todayDay;
         const statusLabel = diff === 0
           ? '今日到期'
           : diff < 0
-            ? `本月 ${t.dayOfMonth} 日账单待确认`
-            : `本月 ${t.dayOfMonth} 日扣款 · 月初预生成`;
+            ? `本月 ${day} 日账单待确认`
+            : `本月 ${day} 日扣款 · 月初预生成`;
         return {
           ...t,
           monthKey: currentMonth,
@@ -1449,68 +1501,60 @@ export function useWorkbench() {
       });
   });
 
-  function confirmMonthlyBill(templateId, customDate = todayStr.value) {
-    const t = (state.settings.ledgerTemplates || []).find(item => String(item.id) === String(templateId));
-    if (!t) return false;
-    const currentMonth = todayStr.value.slice(0, 7);
-    const when = /^\d{4}-\d{2}-\d{2}$/.test(String(customDate)) ? customDate : todayStr.value;
-    const ok = addLedgerRecord({
-      type: t.type,
-      amount: t.amount,
-      note: t.note || t.name,
-      cat: t.cat,
-      date: when
-    });
-    if (!ok) return false;
-    t.lastPosted = when;
-    save();
-    const prev = Array.isArray(extState.confirmedMonthlyBills[currentMonth])
-      ? extState.confirmedMonthlyBills[currentMonth]
-      : [];
-    if (!prev.map(String).includes(String(t.id))) {
-      extState.confirmedMonthlyBills = {
-        ...extState.confirmedMonthlyBills,
-        [currentMonth]: [...prev, String(t.id)]
-      };
-      saveExtState();
+  function postMonthlyBills(bills, date) {
+    if (!bills.length) return 0;
+    const month = todayStr.value.slice(0, 7);
+    if (typeof date !== 'string' || !date.startsWith(`${month}-`) || todayKey(new Date(`${date}T12:00:00`)) !== date) {
+      showToast('请为本月账单选择本月内的有效记账日期');
+      return 0;
     }
-    showToast(`已确认入账「${t.name}」¥${Number(t.amount).toFixed(2)}`);
-    return true;
+    const ids = new Set(bills.map(t => String(t.id)));
+    const templates = state.settings.ledgerTemplates.filter(t => ids.has(String(t.id)));
+    if (templates.length !== ids.size) {
+      showToast('账单模板编号重复，请先检查模板');
+      return 0;
+    }
+    if (state.ledger.length + templates.length > COLLECTION_LIMITS.ledger) {
+      showToast('账目数量将超出上限，未入账，请先导出并清理');
+      return 0;
+    }
+    for (const t of templates) {
+      state.ledger.unshift({ id: nextId(), type: t.type, amount: t.amount, note: t.note || t.name,
+        cat: t.cat || CATEGORIES[0], date });
+      t.lastPosted = date;
+    }
+    const confirmed = extState.confirmedMonthlyBills;
+    const patch = { confirmedMonthlyBills: { ...confirmed, [month]: [...(confirmed[month] || []), ...ids] } };
+    if (!persist(state, patch)) return 0;
+    const [first] = templates;
+    showToast(templates.length === 1
+      ? `已确认入账「${first.name}」¥${Number(first.amount).toFixed(2)}`
+      : `已批量确认入账 ${templates.length} 笔本月固定账单`);
+    return templates.length;
   }
 
-  function confirmAllMonthlyBills() {
-    const list = [...pendingMonthlyBills.value];
-    if (!list.length) return 0;
-    let count = 0;
-    for (const bill of list) {
-      if (confirmMonthlyBill(bill.id, todayStr.value)) count += 1;
-    }
-    if (count > 1) {
-      showToast(`已批量确认入账 ${count} 笔本月固定账单`);
-    }
-    return count;
+  function confirmMonthlyBill(templateId, customDate = todayStr.value) {
+    const pending = pendingMonthlyBills.value.find(t => String(t.id) === String(templateId));
+    return !!pending && postMonthlyBills([pending], customDate) === 1;
+  }
+
+  function confirmAllMonthlyBills(customDate = todayStr.value) {
+    return postMonthlyBills(pendingMonthlyBills.value, customDate);
   }
 
   function skipMonthlyBill(templateId) {
-    const t = (state.settings.ledgerTemplates || []).find(item => String(item.id) === String(templateId));
+    const t = pendingMonthlyBills.value.find(item => String(item.id) === String(templateId));
     if (!t) return false;
-    const currentMonth = todayStr.value.slice(0, 7);
-    const prev = Array.isArray(extState.skippedMonthlyBills[currentMonth])
-      ? extState.skippedMonthlyBills[currentMonth]
-      : [];
-    if (!prev.map(String).includes(String(t.id))) {
-      extState.skippedMonthlyBills = {
-        ...extState.skippedMonthlyBills,
-        [currentMonth]: [...prev, String(t.id)]
-      };
-      saveExtState();
-    }
+    const skipped = extState.skippedMonthlyBills;
+    const next = [...(skipped[t.monthKey] || []), String(t.id)];
+    if (!persist(null, { skippedMonthlyBills: { ...skipped, [t.monthKey]: next } }, { checkRelated: true })) return false;
     showToast(`已跳过本月「${t.name}」待确认账单`);
     return true;
   }
 
   const upcomingRenewals = computed(() => {
-    const now = nowDate.value;
+    const now = todayDate.value;
+    const pending = new Set(pendingMonthlyBills.value.map(t => t.id));
     const start = new Date(now);
     start.setHours(0, 0, 0, 0);
     const build = (template, year, month) => {
@@ -1521,7 +1565,7 @@ export function useWorkbench() {
       .filter(template => template.frequency === 'monthly' && template.enabled)
       .map(template => {
         let next = build(template, now.getFullYear(), now.getMonth());
-        if (next < start) {
+        if (next < start || !pending.has(template.id)) {
           const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
           next = build(template, nextMonth.getFullYear(), nextMonth.getMonth());
         }
@@ -1531,14 +1575,14 @@ export function useWorkbench() {
       .sort((a, b) => a.days - b.days);
   });
 
-  function deleteLedgerRecord(id) {    const idx = state.ledger.findIndex(r => r.id === id);
+  function deleteLedgerRecord(id) {
+    const idx = state.ledger.findIndex(r => r.id === id);
     if (idx < 0) return;
     const removed = { ...state.ledger[idx] };
     state.ledger.splice(idx, 1);
     if (!save()) return;
     showUndo(`已删除账目「${removed.note}」`, () => {
-      state.ledger.splice(Math.min(idx, state.ledger.length), 0, removed);
-      save();
+      if (restoreRow(state.ledger, idx, removed)) save();
     });
   }
 
@@ -1568,8 +1612,7 @@ export function useWorkbench() {
     });
     if (!created) { showToast('习惯格式无效'); return false; }
     state.habits = [...state.habits, created];
-    if (!save()) { state.habits = state.habits.filter(h => h.id !== created.id); return false; }
-    return true;
+    return save();
   }
 
   function checkInHabit(id, day = habitDay()) {
@@ -1579,8 +1622,7 @@ export function useWorkbench() {
     const after = checkIn(before, day);
     if (after === before) return false;
     state.habits.splice(idx, 1, after);
-    if (!save()) { state.habits.splice(idx, 1, before); return false; }
-    return true;
+    return save();
   }
 
   function clearHabitDay(id, day = habitDay()) {
@@ -1590,17 +1632,14 @@ export function useWorkbench() {
     const after = clearDay(before, day);
     if (after === before) return false;
     state.habits.splice(idx, 1, after);
-    if (!save()) { state.habits.splice(idx, 1, before); return false; }
-    return true;
+    return save();
   }
 
   function deleteHabit(id) {
     const idx = state.habits.findIndex(h => String(h.id) === String(id));
     if (idx < 0) return false;
-    const removed = state.habits[idx];
     state.habits = state.habits.filter(h => String(h.id) !== String(id));
-    if (!save()) { state.habits = [...state.habits, removed]; return false; }
-    return true;
+    return save();
   }
 
   const habitToday = computed(() => todayProgress(state.habits, todayStr.value));
@@ -1635,8 +1674,7 @@ export function useWorkbench() {
     state.sport.splice(idx, 1);
     if (!save()) return;
     showUndo('已删除运动记录', () => {
-      state.sport.push(removed);
-      save();
+      if (restoreRow(state.sport, idx, removed)) save();
     });
   }
 
@@ -1650,6 +1688,16 @@ export function useWorkbench() {
     state.focus.total ? Math.min(100, Math.max(0, (1 - focusRemainingSec.value / state.focus.total) * 100)) : 0
   );
   const linkedFocusTask = computed(() => uniqueTaskById(state.todos, state.focus.taskId));
+
+  // The display uses dueAt, not the last saved remaining seconds. A persisted cursor lets
+  // the next tick/reload recover elapsed time across throttling, midnight and page exits.
+  function checkpointFocus(now, force = false) {
+    const session = state.focus;
+    if (!session.running || !store.canWrite || (!force && now < retryBackgroundAt)) return;
+    const since = session.lastCreditedAt ?? session.dueAt - Math.round(session.remaining * 1000);
+    if (now < session.dueAt && (now <= since || (!force && now - since < FOCUS_CHECKPOINT_MS))) return;
+    if (!applyFocusSettlement(settleFocus(session, now))) retryBackgroundAt = now + FOCUS_CHECKPOINT_MS;
+  }
 
   function applyFocusSettlement(result) {
     const completed = result.completionContext;
@@ -1671,11 +1719,12 @@ export function useWorkbench() {
       state.study[day] = (state.study[day] || 0) + seconds;
     }
     state.focus = { ...result.session };
-    save();
+    if (!save()) return false;
     if (result.completed) {
       if (state.soundOn) chime('done');
       showToast('专注时段已完成！');
     }
+    return true;
   }
 
   function toggleFocusTimer() {
@@ -1683,18 +1732,20 @@ export function useWorkbench() {
     const result = state.focus.running
       ? pauseFocus(state.focus, Date.now())
       : startFocus(state.focus, Date.now());
-    applyFocusSettlement(result);
+    return applyFocusSettlement(result);
   }
 
-  function setFocusDuration(minutes, { reset = false } = {}) {
+  function setFocusDuration(minutes, { reset = false, start = false } = {}) {
     const mins = Number(minutes);
     if (!Number.isInteger(mins) || mins < 1 || mins > 180) {
       showToast('专注时长需为 1–180 分钟整数');
       return false;
     }
     if (!reset) state.settings.focusMinutes = mins;
-    applyFocusSettlement(resetFocus(state.focus, Date.now(), mins * 60));
-    return true;
+    const now = Date.now();
+    const result = resetFocus(state.focus, now, mins * 60);
+    if (start) result.session = startFocus(result.session, now).session;
+    return applyFocusSettlement(result);
   }
 
   function linkTaskToFocus(taskId, goStudy = false) {
@@ -1708,7 +1759,7 @@ export function useWorkbench() {
       return false;
     }
     state.focus = { ...state.focus, text: task.text, taskId: task.id };
-    save();
+    if (!save()) return false;
     showToast(`已将「${task.text}」设为当前专注任务`);
     if (goStudy) goto('study');
     return true;
@@ -1721,15 +1772,14 @@ export function useWorkbench() {
     }
     const clean = String(text || '').trim().slice(0, 300);
     state.focus = { ...state.focus, text: clean, taskId: null };
-    save();
-    return true;
+    return save();
   }
 
   // 便签与链接操作（Workspace）
   function saveNoteRecord({ id, title, body }) {
     try {
       const record = { title: String(title || '').trim(), body: String(body || '') };
-      if (id) record.id = Number(id);
+      record.id = id ? Number(id) : nextId();
       state.notes = upsertNote(state.notes || [], record, Date.now());
       if (!save()) return false;
       return true;
@@ -1740,21 +1790,20 @@ export function useWorkbench() {
   }
 
   function removeNoteRecord(id) {
-    const before = [...(state.notes || [])];
-    const target = before.find(n => n.id === id);
+    const index = state.notes.findIndex(n => n.id === id);
+    const target = state.notes[index];
     if (!target) return;
-    state.notes = deleteNote(before, id);
+    state.notes = deleteNote(state.notes, id);
     if (!save()) return;
     showUndo(`已删除便签「${target.title}」`, () => {
-      state.notes = before;
-      save();
+      if (restoreRow(state.notes, index, target)) save();
     });
   }
 
   function saveLinkRecord({ id, title, url }) {
     try {
       const record = { title: String(title || '').trim(), url: String(url || '').trim() };
-      if (id) record.id = Number(id);
+      record.id = id ? Number(id) : nextId();
       state.links = upsertLink(state.links || [], record, Date.now());
       if (!save()) return false;
       return true;
@@ -1765,14 +1814,13 @@ export function useWorkbench() {
   }
 
   function removeLinkRecord(id) {
-    const before = [...(state.links || [])];
-    const target = before.find(l => l.id === id);
+    const index = state.links.findIndex(l => l.id === id);
+    const target = state.links[index];
     if (!target) return;
-    state.links = deleteLink(before, id);
+    state.links = deleteLink(state.links, id);
     if (!save()) return;
     showUndo(`已删除链接「${target.title}」`, () => {
-      state.links = before;
-      save();
+      if (restoreRow(state.links, index, target)) save();
     });
   }
 
@@ -1796,18 +1844,20 @@ export function useWorkbench() {
     }
     try {
       if (action === 'complete-task') {
-        const next = completeFocusTask(JSON.parse(JSON.stringify(state)), alert, Date.now());
+        const next = completeFocusTask(state, alert, Date.now());
         Object.assign(state, next);
-        showToast('关联任务已完成');
+        return finishTask(uniqueTaskById(state.todos, alert.taskId), '关联任务已完成');
       } else if (action === 'ack') {
         state.pendingAlerts = ackAlert(state.pendingAlerts, alert.sourceKind, alert.sourceId);
       } else if (action === 'snooze') {
         state.pendingAlerts = snoozeAlert(state.pendingAlerts, alert.sourceKind, alert.sourceId, Date.now(), 5);
-        showToast('已延后 5 分钟提醒');
-      }
-      save();
+      } else return false;
+      if (!save()) return false;
+      if (action === 'snooze') showToast('已延后 5 分钟提醒');
+      return true;
     } catch (err) {
       showToast(err.message || '操作失败');
+      return false;
     }
   }
 
@@ -1887,16 +1937,30 @@ export function useWorkbench() {
     }
   }
 
+  function restoreReminder(reminder, alert, index = state.reminders.length) {
+    if (typeof reminder.taskId === 'number') {
+      const owner = uniqueTaskById(state.todos, reminder.taskId);
+      if (!owner || owner.done || owner.date !== reminder.date || owner.time !== reminder.time ||
+          state.reminders.some(r => r.taskId === reminder.taskId)) return false;
+    }
+    if (!restoreRow(state.reminders, index, reminder)) return false;
+    if (alert && !state.pendingAlerts.some(a => a.sourceKind === 'reminder' && a.sourceId === reminder.id)) {
+      state.pendingAlerts.push(alert);
+    }
+    return true;
+  }
+
   function deleteReminderById(id) {
     const idx = state.reminders.findIndex(r => r.id === id);
     if (idx < 0) return;
     const removed = { ...state.reminders[idx] };
+    const alert = state.pendingAlerts.find(a => a.sourceKind === 'reminder' && a.sourceId === id);
     state.reminders.splice(idx, 1);
     state.pendingAlerts = removeSourceAlerts(state.pendingAlerts, 'reminder', id);
     if (!save()) return;
     showUndo(`已删除提醒「${removed.label}」`, () => {
-      state.reminders.push(removed);
-      save();
+      if (restoreReminder(removed, alert, idx)) save();
+      else showToast('提醒或关联任务已变化，未恢复旧提醒');
     });
   }
 
@@ -1907,43 +1971,35 @@ export function useWorkbench() {
     if (Math.floor(now / 60000) !== Math.floor(minuteTick.value / 60000)) {
       minuteTick.value = now;
     }
-    if (state.focus.running) {
-      const res = settleFocus(state.focus, now);
-      if (res.completed || Object.keys(res.dayCredits).length > 0) {
-        applyFocusSettlement(res);
-      }
-    }
-    const due = scanDue(state.reminders, now);
+    if (!store.canWrite || now < retryBackgroundAt) return;
+    checkpointFocus(now);
+    if (now < retryBackgroundAt) return;
+    const due = scanDue(toRaw(state.reminders), now);
     if (due.length > 0) {
-      let pending = state.pendingAlerts;
       try {
-        for (const r of due) {
-          pending = upsertAlert(pending, {
-            sourceKind: 'reminder',
-            sourceId: r.id,
-            label: r.label,
-            text: r.text || r.label,
-            icon: r.icon || 'bell',
-            dueAt: r.kind === 'timer' ? r.endAt : r.nextAt,
-            snoozedUntil: null
-          }, now);
-        }
+        const pending = upsertAlerts(state.pendingAlerts, due.map(r => ({
+          sourceKind: 'reminder', sourceId: r.id, label: r.label,
+          text: r.text || r.label, icon: r.icon || 'bell',
+          dueAt: r.kind === 'timer' ? r.endAt : r.nextAt, snoozedUntil: null
+        })), now);
+        const ids = new Set(due.map(r => r.id));
+        const reminders = state.reminders.map(r => ids.has(r.id) ? advance(r, now) : r);
         state.pendingAlerts = pending;
-        state.reminders = state.reminders.map(r => due.some(d => d.id === r.id) ? advance(r, now) : r);
-        save();
-        if (state.soundOn) chime('done');
-      } catch { /* ignore */ }
+        state.reminders = reminders;
+        if (!save()) retryBackgroundAt = now + FOCUS_CHECKPOINT_MS;
+        else if (state.soundOn) chime('done');
+      } catch {
+        retryBackgroundAt = now + FOCUS_CHECKPOINT_MS;
+        showToast('提醒更新失败，请检查提醒设置');
+      }
     }
   }, 1000);
 
   // 初始化应用外观与路由监听
   syncThemeDOM();
-  if (state.focus.running) {
-    applyFocusSettlement(settleFocus(state.focus, Date.now()));
-  }
+  checkpointFocus(Date.now(), true);
   window.addEventListener('popstate', e => {
-    const p = e.state?.page || new URLSearchParams(location.search).get('page') || 'home';
-    currentPage.value = PAGE_LABELS[p] ? p : 'home';
+    currentPage.value = validPage(e.state?.page || pageFromUrl());
   });
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (appearance.theme === 'system') syncThemeDOM();
@@ -1997,8 +2053,7 @@ export function useWorkbench() {
         return ok;
       }
       case 'focus':
-        if (!setFocusDuration(Number(p.minutes))) return false;
-        applyFocusSettlement(startFocus(state.focus, Date.now()));
+        if (!setFocusDuration(Number(p.minutes), { start: true })) return false;
         showToast(`已启动 ${p.minutes} 分钟专注计时`);
         return true;
       case 'reminder': {
@@ -2030,21 +2085,33 @@ export function useWorkbench() {
   // 备份导入与导出
   function exportBackupData() {
     try {
-      // Validate the compact form first: pretty-printing adds ~15% and can push a record that
-      // still saves correctly over the strict 2 MB import limit.
-      const compact = JSON.stringify(state);
-      parseBackup(compact);
-      const pretty = JSON.stringify(state, null, 2);
-      const json = pretty.length <= MAX_BACKUP_CHARS ? pretty : compact;
+      const raw = !store.canWrite;
+      let json;
+      if (raw) {
+        // Defaults are just a view of an unreadable record. Preserve the actual bytes,
+        // including whitespace or broken JSON; never validate or migrate this download.
+        json = store.rawText();
+        if (json === null) {
+          showToast('无法读取原始记录，未导出空白备份，请先检查浏览器存储设置');
+          return false;
+        }
+      } else {
+        const compact = JSON.stringify(toRaw(state));
+        parseBackup(compact);
+        const pretty = JSON.stringify(toRaw(state), null, 2);
+        json = pretty.length <= MAX_BACKUP_CHARS ? pretty : compact;
+      }
       const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `lime-workbench-${todayKey()}.json`;
+      a.download = `lime-workbench-${raw ? 'raw-' : ''}${todayKey()}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast('工作台数据备份已导出');
+      showToast(raw ? '原始记录已导出，可能需要修复或使用较新版本打开' : '工作台数据备份已导出');
+      return true;
     } catch {
       showToast('导出失败：请检查当前数据');
+      return false;
     }
   }
 
@@ -2054,10 +2121,14 @@ export function useWorkbench() {
       showToast('备份文件体积过大');
       return false;
     }
+    const before = store.rawText();
     try {
       const imported = parseBackup(await file.text());
-      store.writeReplacement(imported);
-      Object.assign(state, imported);
+      if (before !== store.rawText()) {
+        showToast('读取备份期间工作台数据已变更，请重新确认导入');
+        return false;
+      }
+      if (!persist(imported, null, { replacement: true })) return false;
       showToast('备份已成功导入');
       return true;
     } catch {
@@ -2074,8 +2145,7 @@ export function useWorkbench() {
       showToast('月度预算需设置在 100 – 10,000,000 元之间');
       return false;
     }
-    extState.monthlyBudget = val;
-    saveExtState();
+    if (!persist(null, { monthlyBudget: val })) return false;
     showToast(`月度预算已更新为 ¥${val.toLocaleString()}`);
     return true;
   }
@@ -2102,16 +2172,20 @@ export function useWorkbench() {
       showToast('日报内容为空，无法归档');
       return false;
     }
+    if (cleanMd.length > 20000) {
+      showToast('归档内容超过 20000 字符，请下载 Markdown 保留全文');
+      return false;
+    }
     const doneVal = Number(doneCount ?? stats.done) || 0;
     const doingVal = Number(doingCount ?? stats.doing) || 0;
     const focusVal = Number(focusMinutes ?? stats.focus) || 0;
     const date = todayStr.value;
     const entry = {
-      id: `rep-${Date.now()}`,
+      id: `rep-${date}-${range === 'week' ? 'week' : 'today'}`,
       date,
       range: range === 'week' ? 'week' : 'today',
       title: String(title || `${date} 工作${range === 'week' ? '周报' : '日报'}`).slice(0, 120),
-      markdown: cleanMd.slice(0, 20000),
+      markdown: cleanMd,
       doneCount: doneVal,
       doingCount: doingVal,
       focusMinutes: focusVal,
@@ -2130,8 +2204,7 @@ export function useWorkbench() {
     } else {
       list.unshift(entry);
     }
-    extState.reportArchive = list.slice(0, 60);
-    saveExtState();
+    if (!persist(null, { reportArchive: list.slice(0, 60) })) return false;
     showToast(existingIdx >= 0 ? '已更新今日归档记录' : '已归档至历史日报时间线');
     return true;
   }
@@ -2141,36 +2214,30 @@ export function useWorkbench() {
     const removed = { ...extState.reportArchive[idx] };
     const next = [...extState.reportArchive];
     next.splice(idx, 1);
-    extState.reportArchive = next;
-    saveExtState();
+    if (!persist(null, { reportArchive: next })) return false;
     showUndo(`已删除归档「${removed.title}」`, () => {
       const restored = [...extState.reportArchive];
-      restored.splice(Math.min(idx, restored.length), 0, removed);
-      extState.reportArchive = restored;
-      saveExtState();
+      if (restored.length >= 60 || restored.some(r => r.date === removed.date && r.range === removed.range)) {
+        showToast('归档已更新或已满，未覆盖现有记录');
+        return;
+      }
+      if (restoreRow(restored, idx, removed)) persist(null, { reportArchive: restored });
     });
     return true;
   }
 
   function clearAllData() {
-    const fresh = defaultState();
-    try {
-      store.writeReplacement(fresh);
-    } catch {
-      // A locked store (corrupt snapshot, disabled storage) must not report success: the old
-      // records would still be there on the next load.
-      showToast('清空失败：本机存储为只读，请先导出备份或清理站点数据');
-      return false;
-    }
-    Object.assign(state, fresh);
-    Object.assign(extState, cleanExtState());
-    saveExtState();
+    if (!persist(defaultState(), null, { replacement: true, reset: true })) return false;
     blocks.value = DEFAULT_BLOCKS.map(b => ({ ...b }));
     standupDraft.blockers = '';
     standupDraft.highlights = '';
     try {
       localStore.removeItem(BLOCKS_LAYOUT_KEY);
-    } catch { /* ignore */ }
+      localStore.removeItem(STANDUP_DRAFT_KEY);
+    } catch {
+      showToast('工作台记录已清空，但布局或日报草稿未能清理');
+      return false;
+    }
     showToast('已清空本机工作台记录');
     return true;
   }
@@ -2178,6 +2245,7 @@ export function useWorkbench() {
   if (typeof window !== 'undefined') {
     autoPostLedgerTemplates();
     watch(todayStr, () => autoPostLedgerTemplates());
+    if (extensions.blocked && store.canWrite) showToast('扩展记录无法读取，已保留原数据，主记录仍可用');
   }
 
   singleton = {
@@ -2185,6 +2253,7 @@ export function useWorkbench() {
     extState,
     appearance,
     storageBlocked,
+    replacementRevision,
     nowTick,
     nowDate,
     currentPage,
@@ -2227,6 +2296,7 @@ export function useWorkbench() {
     waterPercent,
     stepsToday,
     stepsPercent,
+    studySecondsOn,
     studyTodayMinutes,
     studyPercent,
     offWorkStatus,

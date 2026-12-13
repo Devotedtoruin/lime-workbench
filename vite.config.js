@@ -1,65 +1,77 @@
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
-import { cpSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { renderThemeMeta, sha256, verifyThemeMeta } from './tools/gen-theme-meta.mjs';
 
-function syncAssetDirectories() {
-  const root = process.cwd();
-  const srcAssets = resolve(root, 'assets');
-  if (!existsSync(srcAssets)) return;
-  cpSync(srcAssets, resolve(root, 'public/assets'), { recursive: true });
-}
+// A previously installed cache-first shell may prevent src/main.js in dev from loading.
+// Browser update checks still request the script directly. Retire it without reloading
+// open editors; the next navigation goes to Vite. configureServer never runs in preview.
+const retireDevWorker = {
+  name: 'lime-retire-dev-worker',
+  apply: 'serve',
+  configureServer({ config, middlewares }) {
+    middlewares.use((req, res, next) => {
+      if (req.method !== 'GET' || req.url !== `${config.base}sw.js`) return next();
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(`
+        const scope = self.registration.scope;
+        if (new URL('./', self.location.href).href !== scope) throw new Error('Unexpected worker scope');
+        self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+        self.addEventListener('activate', event => event.waitUntil((async () => {
+          await self.registration.unregister();
+          const prefix = 'lime-workbench-' + encodeURIComponent(scope) + '-';
+          const keys = await caches.keys();
+          await Promise.all(keys.filter(key => key.startsWith(prefix)).map(key => caches.delete(key)));
+        })()));
+      `);
+    });
+  }
+};
 
-// The hand-made SVG/PNG library lives in /assets (icons, weather images). Ensure it is always
-// present in public/assets (for dev server) and dist/assets (for production builds).
-function copyAssets() {
+// Vite already serves/copies public/assets. Keep the manifest next to its relative icons
+// and don't bundle a second hashed copy of the favicon from the source assets directory.
+function offlineShell() {
   return {
-    name: 'lime-copy-assets',
-    configResolved() {
-      syncAssetDirectories();
+    name: 'lime-offline-shell',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html) {
+        return renderThemeMeta(html).replace(/<link rel="(icon|apple-touch-icon|manifest)"/g,
+          '<link vite-ignore rel="$1"');
+      }
     },
-    closeBundle() {
-      const root = process.cwd();
-      if (existsSync(resolve(root, 'assets'))) {
-        cpSync(resolve(root, 'assets'), resolve(root, 'dist/assets'), { recursive: true });
+    generateBundle: {
+      // Vite rewrites dynamic preload dependencies in generateBundle. Hash the final bytes.
+      order: 'post',
+      handler(_, bundle) {
+        const { publicDir } = this.environment.config;
+        const shell = bundle['index.html'];
+        shell.source = shell.source.replace(/<link\s+rel="manifest"/g, '<link rel="manifest"');
+        verifyThemeMeta(shell.source);
+        const chunks = {};
+        for (const file of Object.values(bundle)) {
+          if (file.type === 'chunk' || file.fileName.endsWith('.css')) {
+            chunks[`./${file.fileName}`] = sha256(file.type === 'chunk' ? file.code : file.source);
+          }
+        }
+        const images = readdirSync(publicDir, { recursive: true })
+          .map(path => path.replaceAll('\\', '/'))
+          .filter(path => /^(?:assets\/)?(?:icons\/|img\/)?[\w-]+\.(?:svg|png)$/.test(path))
+          .sort().map(path => `./${path}`);
+        const manifest = { html: sha256(shell.source), chunks, images };
+        const worker = readFileSync(resolve(publicDir, 'sw.js'), 'utf8');
+        this.emitFile({ type: 'asset', fileName: 'sw.js',
+          source: `self.__LIME_PRECACHE = ${JSON.stringify(manifest)};\n${worker}` });
       }
     }
   };
 }
 
-// Vite rewrites <link rel="manifest" href="manifest.webmanifest"> into a hashed asset under
-// /assets/. That breaks the PWA: the manifest's icon paths are relative to the manifest, so
-// /assets/manifest-abc.webmanifest would look for /assets/pwa-192.png. Keep the URL literal.
-function keepManifestUrl() {
-  return {
-    name: 'lime-keep-manifest-url',
-    apply: 'build',
-    enforce: 'post',
-    transformIndexHtml(html) {
-      return html.replace(
-        /<link\s+rel="manifest"[^>]*href="[^"]*"[^>]*>/,
-        '<link rel="manifest" href="manifest.webmanifest">'
-      );
-    }
-  };
-}
-
-// dist/index.html is what static hosting exposes, and neither Pages nor a Tauri WebView sends a
-// CSP header. The entry script name is only known after Vite hashes it, so the policy is written
-// after the bundle instead of being a literal in index.html.
-function injectCsp() {
-  return {
-    name: 'lime-inject-csp',
-    apply: 'build',
-    closeBundle() {
-      execFileSync(process.execPath, [resolve(process.cwd(), 'tools/gen-theme-meta.mjs')], { stdio: 'inherit' });
-    }
-  };
-}
-
 export default defineConfig({
-  plugins: [vue(), copyAssets(), keepManifestUrl(), injectCsp()],
+  plugins: [vue(), retireDevWorker, offlineShell()],
   base: './',
   publicDir: 'public',
   server: {

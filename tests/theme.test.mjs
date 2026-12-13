@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { THEME_COLORS, applyThemeColor } from '../js/theme.js';
+import { renderThemeMeta, verifyThemeMeta } from '../tools/gen-theme-meta.mjs';
 
 const root = new URL('../', import.meta.url);
 const read = name => readFile(new URL(name, root), 'utf8');
@@ -84,4 +86,20 @@ test('the CSP omits directives that <meta> cannot enforce and sources browsers r
   assert.doesNotMatch(csp, /\[::1\]:\*/);
   assert.match(csp, /connect-src[^;]*https:/);
   assert.match(csp, /connect-src[^;]*http:\/\/localhost:\*/);
+});
+
+test('the build emits one policy before any script and hashes only the inline boot content', async () => {
+  const source = await read('index.html');
+  verifyThemeMeta(source, { template: true });
+  const html = renderThemeMeta(source);
+  verifyThemeMeta(html);
+  const [, nonce, script] = html.match(/<script data-lime-boot nonce="([^"]+)">([\s\S]+?)<\/script>/);
+  const hash = createHash('sha256').update(script).digest('base64');
+  const beforeScript = html.slice(0, html.indexOf('<script'));
+  assert.ok(beforeScript.includes(`script-src 'self' 'nonce-${nonce}' 'sha256-${hash}'`));
+  assert.notEqual(renderThemeMeta(source), html, 'every build needs a fresh nonce');
+  assert.throws(() => verifyThemeMeta(html.replace(hash, 'wrong')), /CSP/);
+  assert.throws(() => verifyThemeMeta(html.replace(script, `${script};`)), /CSP/);
+  assert.throws(() => verifyThemeMeta(html.replace(/(<meta http-equiv=.*>)\s*(<script data-lime-boot.*>)/, '$2\n$1')), /CSP/);
+  assert.throws(() => renderThemeMeta(source.replace('<!-- lime:csp -->', '')), /lime:csp/);
 });

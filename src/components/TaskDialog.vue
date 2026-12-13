@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { breakdownSubtasksWithAI } from '../lib/ai-assist.js';
+import { useAIRequest } from '../lib/ai-request.js';
 
 const props = defineProps({
   open: Boolean,
@@ -21,13 +22,36 @@ const form = reactive({
   subtasks: []
 });
 const newSubtaskText = ref('');
-const aiBreakingDown = ref(false);
+const breakdown = useAIRequest(() => props.open, () => props.task, () => form.text, () => form.tag, wb.replacementRevision);
+const aiBreakingDown = breakdown.busy;
 const isEdit = computed(() => Boolean(props.task?.id));
 const titleId = 'task-dialog-title';
+let original;
+
+// A storage event may replace the live task or only its separately stored checklist.
+// Compare values rather than object identity: unrelated saves also rebuild the list.
+function liveTask(id) {
+  return wb.state.todos.find(task => String(task.id) === String(id));
+}
+function fingerprint(id, task) {
+  if (!id || !task) return null;
+  return JSON.stringify([
+    wb.replacementRevision.value, id, task.text, task.date, task.time, task.priority, task.tag, task.done, task.completedAt,
+    wb.getTaskRecurrence(id), wb.extState.monthlyAnchors?.[id],
+    wb.getSubtasks(id).map(step => [step.id, step.text, step.done])
+  ]);
+}
+function stillCurrent(id = props.task?.id, expected = original) {
+  if (!id || (expected && expected === fingerprint(id, liveTask(id)))) return true;
+  wb.showToast('任务或子步骤已变更，未写入本次修改。请重新打开任务后再操作。');
+  return false;
+}
 
 watch(() => props.open, open => {
   if (!open) return;
-  const t = props.task;
+  const id = props.task?.id;
+  const t = id ? liveTask(id) : props.task;
+  original = fingerprint(id, t);
   form.text = t?.text || '';
   form.date = t?.date ?? wb.todayStr.value;
   form.time = t?.time || '';
@@ -36,16 +60,18 @@ watch(() => props.open, open => {
   form.recurrence = t?.id ? wb.getTaskRecurrence(t.id) : 'none';
   form.subtasks = t?.id ? wb.getSubtasks(t.id).map(s => ({ ...s })) : [];
   newSubtaskText.value = '';
-  aiBreakingDown.value = false;
-});
+}, { immediate: true });
 
-function close() { emit('update:open', false); }
-
-function onEscape(event) {
-  if (props.open && event.key === 'Escape') close();
+function close() {
+  breakdown.cancel();
+  emit('update:open', false);
 }
-onMounted(() => window.addEventListener('keydown', onEscape));
-onBeforeUnmount(() => window.removeEventListener('keydown', onEscape));
+
+function onSubtaskEnter(event) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  addDraftSubtask();
+}
 
 function addDraftSubtask() {
   const clean = newSubtaskText.value.trim();
@@ -72,10 +98,11 @@ async function requestAiBreakdown() {
     wb.showToast('请先输入任务内容后再使用 AI 拆解');
     return;
   }
-  if (aiBreakingDown.value) return;
-  aiBreakingDown.value = true;
+  if (!props.open || aiBreakingDown.value || !stillCurrent()) return;
+  const signal = breakdown.start();
   try {
-    const res = await breakdownSubtasksWithAI(cleanTitle, form.tag);
+    const res = await breakdownSubtasksWithAI(cleanTitle, form.tag, { signal });
+    if (!breakdown.current(signal) || !stillCurrent()) return;
     if (!res.ok) {
       wb.showToast(res.error || 'AI 拆解未返回有效步骤');
       return;
@@ -99,11 +126,12 @@ async function requestAiBreakdown() {
         : `已根据任务语义智能生成 ${added} 项执行步骤`
     );
   } finally {
-    aiBreakingDown.value = false;
+    breakdown.finish(signal);
   }
 }
 
 function submit() {
+  if (!props.open || aiBreakingDown.value || !stillCurrent()) return;
   // 如果子步骤输入框还有未回车文本，自动并入
   if (newSubtaskText.value.trim() && form.subtasks.length < 20) {
     addDraftSubtask();
@@ -124,15 +152,16 @@ function submit() {
 }
 
 function remove() {
-  if (!isEdit.value) return;
+  if (!props.open || !isEdit.value || aiBreakingDown.value || !stillCurrent()) return;
   const id = props.task.id;
+  const expected = original;
   close();
   wb.askConfirm({
     title: '删除任务',
     message: '删除这个任务？关联提醒与子步骤会一并移除，删除后可短暂撤销。',
     confirmText: '删除任务',
     danger: true,
-    onConfirm: () => wb.deleteTodo(id)
+    onConfirm: () => stillCurrent(id, expected) && wb.deleteTodo(id)
   });
 }
 
@@ -212,7 +241,7 @@ function onOverlay(event) { if (event.target === event.currentTarget) close(); }
                 class="input subtask-input"
                 maxlength="120"
                 placeholder="输入具体执行步骤后按添加…"
-                @keydown.enter.prevent="addDraftSubtask"
+                @keydown.enter="onSubtaskEnter"
               />
               <button class="btn btn-soft btn-sm" type="button" @click="addDraftSubtask">添加步骤</button>
             </div>
@@ -228,12 +257,12 @@ function onOverlay(event) { if (event.target === event.currentTarget) close(); }
           </div>
 
           <div class="modal-actions">
-            <button v-if="isEdit" class="btn btn-ghost btn-danger-text" type="button" @click="remove">
+            <button v-if="isEdit" class="btn btn-ghost btn-danger-text" type="button" :disabled="aiBreakingDown" @click="remove">
               <img :src="asset('assets/icons/trash.svg')" alt="" />删除
             </button>
             <span style="flex: 1"></span>
             <button class="btn btn-soft" type="button" @click="close">取消</button>
-            <button class="btn btn-primary" type="submit">
+            <button class="btn btn-primary" type="submit" :disabled="aiBreakingDown">
               <img :src="asset('assets/icons/check.svg')" alt="" />{{ isEdit ? '保存修改' : '创建任务' }}
             </button>
           </div>

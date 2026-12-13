@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { rangeSummary, heatmapWeeks, focusStreak } from '../../js/focus-stats.js';
@@ -9,6 +9,8 @@ const wb = useWorkbench();
 const customMinutes = ref(wb.state.settings.focusMinutes || 25);
 const durationPresets = [15, 25, 50, 90];
 const intentText = ref(wb.state.focus.text || '');
+watch(() => wb.state.focus.text, text => { intentText.value = text || ''; });
+watch(() => wb.state.settings.focusMinutes, minutes => { customMinutes.value = minutes || 25; });
 
 /* ---------------- 专注记录 ---------------- */
 const ranges = [
@@ -19,9 +21,10 @@ const ranges = [
 const rangeDays = ref(7);
 const rangeLabel = computed(() => ranges.find(r => r.days === rangeDays.value)?.label || '7 天');
 
-const summary = computed(() => rangeSummary(wb.state.study, rangeDays.value, new Date()));
-const heat = computed(() => heatmapWeeks(wb.state.study, 8, new Date()));
-const streak = computed(() => focusStreak(wb.state.study, new Date()));
+const today = computed(() => new Date(`${wb.todayStr.value}T12:00:00`));
+const summary = computed(() => rangeSummary(wb.state.study, rangeDays.value, today.value));
+const heat = computed(() => heatmapWeeks(wb.state.study, 8, today.value));
+const streak = computed(() => focusStreak(wb.state.study, today.value));
 
 // Bars scale against the busiest day in the window so a quiet week still shows shape.
 // Zero days keep a visible stub: a 0px bar looks like the day is missing from the chart

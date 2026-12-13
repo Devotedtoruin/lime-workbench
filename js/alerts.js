@@ -29,7 +29,7 @@ function checkSource(sourceKind, sourceId) {
 function checkList(list) {
   if (!Array.isArray(list)) throw new TypeError('Invalid pending alerts');
   if (list.length > MAX_PENDING_ALERTS) throw new RangeError('Pending alert capacity exceeded');
-  const seen = new Set();
+  const positions = new Map();
   for (let i = 0; i < list.length; i++) {
     const descriptor = Object.getOwnPropertyDescriptor(list, i);
     if (!descriptor || !has(descriptor, 'value')) throw new TypeError('Invalid pending alert record');
@@ -37,28 +37,37 @@ function checkList(list) {
     // Omitting snoozedUntil is convenient only for a newly emitted alert, not stored queue records.
     if (!has(descriptor.value, 'snoozedUntil')) throw new TypeError('Invalid pending alert snooze');
     const key = sourceKey(alert.sourceKind, alert.sourceId);
-    if (seen.has(key)) throw new TypeError('Duplicate pending alert source');
-    seen.add(key);
+    if (positions.has(key)) throw new TypeError('Duplicate pending alert source');
+    positions.set(key, i);
   }
-  return list;
+  return positions;
 }
 
 /** Add/update one source without dropping other simultaneous alerts or an active snooze. */
 export function upsertAlert(list, alert, now) {
-  checkList(list);
+  return upsertAlerts(list, [alert], now);
+}
+
+/** After sleep many reminders can be due at once. Validate/index the queue just once. */
+export function upsertAlerts(list, incoming, now) {
+  const positions = checkList(list);
   checkNow(now);
-  const next = normalizePendingAlert(alert);
-  const index = list.findIndex(item => matches(item, next.sourceKind, next.sourceId));
-  if (index === -1) {
-    if (list.length === MAX_PENDING_ALERTS) throw new RangeError('Pending alert capacity exceeded');
-    return [...list, next];
-  }
-  const previous = list[index];
-  if (previous.snoozedUntil !== null && previous.snoozedUntil > now) {
-    next.snoozedUntil = previous.snoozedUntil;
-  }
+  if (!Array.isArray(incoming)) throw new TypeError('Invalid incoming alerts');
   const result = list.slice();
-  result[index] = next;
+  for (let i = 0; i < incoming.length; i++) {
+    const next = normalizePendingAlert(Object.getOwnPropertyDescriptor(incoming, i)?.value);
+    const key = sourceKey(next.sourceKind, next.sourceId);
+    const index = positions.get(key);
+    if (index === undefined) {
+      if (result.length === MAX_PENDING_ALERTS) throw new RangeError('Pending alert capacity exceeded');
+      positions.set(key, result.length);
+      result.push(next);
+    } else {
+      const previous = result[index];
+      if (previous.snoozedUntil > now) next.snoozedUntil = previous.snoozedUntil;
+      result[index] = next;
+    }
+  }
   return result;
 }
 
