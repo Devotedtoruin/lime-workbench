@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import {
@@ -21,20 +21,46 @@ import {
 const wb = useWorkbench();
 
 const GROUPS = [
-  { id: 'dev', label: '研发编码', desc: 'JSON 格式化 · 正则测试 · 时间戳/UUID · 编解码' },
-  { id: 'design', label: '产品与设计', desc: 'WCAG 对比度检测 · 字号比例尺 CSS 生成' },
-  { id: 'study', label: '学术与学习', desc: '加权 GPA 计算 · GB7714 / APA 引文生成' },
-  { id: 'finance', label: '自由职业与经营', desc: '工时报价反推 · 分期合同拆账联动账本' },
-  { id: 'general', label: '通用效率', desc: '日期工作日推算 · 常用单位与汇率换算' }
+  { id: 'dev', label: '研发编码', short: '研发', desc: 'JSON 格式化 · 正则测试 · 时间戳 / UUID · 编解码' },
+  { id: 'design', label: '产品与设计', short: '设计', desc: 'WCAG 对比度检测 · 字号比例尺 CSS 生成' },
+  { id: 'study', label: '学术与学习', short: '学习', desc: '加权 GPA 计算 · GB7714 / APA 引文生成' },
+  { id: 'finance', label: '自由职业与经营', short: '经营', desc: '工时报价反推 · 分期合同拆账联动账本' },
+  { id: 'general', label: '通用效率', short: '通用', desc: '日期工作日推算 · 常用单位与汇率换算' }
 ];
 
-const activeGroup = ref(wb.toolboxTarget.value.group || wb.currentRole.value.defaultToolGroup || 'general');
-const activeSubTool = ref(wb.toolboxTarget.value.tool || '');
+const toolbox = ref(null);
+const activeGroup = ref(wb.currentRole.value.defaultToolGroup || 'general');
+const activeSubTool = ref('');
+const currentGroup = computed(() => GROUPS.find(g => g.id === activeGroup.value));
 
-watch(() => wb.toolboxTarget.value, target => {
-  if (target?.group) activeGroup.value = target.group;
-  if (target?.tool) activeSubTool.value = target.tool;
-}, { deep: true });
+watch(wb.toolboxTarget, async target => {
+  if (GROUPS.some(g => g.id === target.group)) activeGroup.value = target.group;
+  activeSubTool.value = target.tool;
+  if (!target.tool) return;
+  await nextTick();
+  if (target !== wb.toolboxTarget.value) return;
+  const panel = toolbox.value?.querySelector('.is-highlight');
+  const heading = panel?.querySelector('h2');
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  panel.scrollIntoView({ behavior: 'instant', block: 'start' });
+}, { immediate: true });
+
+function onTabKey(event) {
+  const index = GROUPS.indexOf(currentGroup.value);
+  const to = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: GROUPS.length - 1 }[event.key];
+  if (to == null) return;
+  event.preventDefault();
+  const tab = event.currentTarget.children[(to + GROUPS.length) % GROUPS.length];
+  tab.focus();
+  tab.click();
+}
+
+function revealEditor(event) {
+  // Chromium may reveal only the caret, leaving the rest behind a sticky bar.
+  if (event.target.matches('textarea')) event.target.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+}
 
 watch(() => wb.currentRole.value.defaultToolGroup, grp => {
   if (!wb.toolboxTarget.value.group && grp) activeGroup.value = grp;
@@ -154,33 +180,39 @@ const unitRes = computed(() =>
 </script>
 
 <template>
-  <div class="page-shell toolbox-page">
+  <div ref="toolbox" class="page-shell toolbox-page">
     <header class="page-head">
       <div>
-        <h1>职业专属工具箱</h1>
-        <p class="sub">完全离线计算，针对研发、设计、学术、自由职业与日常排期提供即时实用工具。</p>
+        <h1><span class="full-title">职业工具箱</span><span class="short-label">{{ currentGroup.label }}</span></h1>
+        <p class="sub group-description">{{ currentGroup.desc }}</p>
       </div>
+      <span class="badge badge-brand">离线计算</span>
     </header>
 
     <!-- 工具组分类选项卡 -->
-    <div class="group-tabs" role="tablist" aria-label="工具箱职业分类">
+    <div class="group-tabs" role="tablist" aria-label="工具箱职业分类" @keydown="onTabKey">
       <button
         v-for="g in GROUPS"
         :key="g.id"
         type="button"
         role="tab"
+        :id="`group-${g.id}`"
+        :aria-label="g.label"
+        aria-controls="tool-panel"
+        :tabindex="activeGroup === g.id ? 0 : -1"
         class="group-tab"
         :class="{ 'is-active': activeGroup === g.id }"
         :aria-selected="activeGroup === g.id"
         @click="activeGroup = g.id; activeSubTool = ''"
       >
-        <strong>{{ g.label }}</strong>
+        <strong><span>{{ g.label }}</span><span class="short-label">{{ g.short }}</span></strong>
         <small>{{ g.desc }}</small>
       </button>
     </div>
 
+    <div id="tool-panel" role="tabpanel" class="tool-grid" :aria-labelledby="`group-${activeGroup}`" @focusin="revealEditor">
     <!-- 1. 研发编码 -->
-    <div v-if="activeGroup === 'dev'" class="tool-grid">
+    <template v-if="activeGroup === 'dev'">
       <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'json-fmt' }">
         <div class="panel-head">
           <h2 class="panel-title">JSON 格式化与校验</h2>
@@ -191,8 +223,8 @@ const unitRes = computed(() =>
           </div>
         </div>
         <div class="two-pane">
-          <textarea v-model="jsonInput" class="input code-area" rows="8" placeholder="粘贴原始 JSON 字符串…"></textarea>
-          <textarea class="input code-area" rows="8" readonly :value="jsonRes.ok ? jsonRes.output : ''"></textarea>
+          <textarea v-model="jsonInput" class="input code-area" aria-label="原始 JSON" rows="8" placeholder="粘贴原始 JSON 字符串…"></textarea>
+          <textarea class="input code-area" aria-label="JSON 处理结果" rows="8" readonly :value="jsonRes.ok ? jsonRes.output : ''"></textarea>
         </div>
         <p v-if="!jsonRes.ok" class="field-error" role="alert">{{ jsonRes.error }}</p>
         <p v-else class="tool-meta">{{ jsonRes.stats }}</p>
@@ -200,14 +232,14 @@ const unitRes = computed(() =>
 
       <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'regex-test' }">
         <div class="panel-head">
-          <h2 class="panel-title">正则表达式在线调试</h2>
+          <h2 class="panel-title">正则表达式测试</h2>
           <span class="badge numeric">{{ regexRes.ok ? `匹配 ${regexRes.matches.length} 处` : '语法异常' }}</span>
         </div>
         <div class="regex-bar">
-          <input v-model="regexPat" class="input code-inline" placeholder="正则表达式（不含斜杠）" />
-          <input v-model="regexFlags" class="input code-inline flags-input" placeholder="g" maxlength="6" />
+          <input v-model="regexPat" class="input code-inline" aria-label="正则表达式" placeholder="正则表达式（不含斜杠）" />
+          <label class="flags-label">修饰符<input v-model="regexFlags" class="input code-inline flags-input" aria-label="正则修饰符" placeholder="g" maxlength="6" /></label>
         </div>
-        <textarea v-model="regexSample" class="input" rows="3" placeholder="输入待匹配测试文本…"></textarea>
+        <textarea v-model="regexSample" class="input" aria-label="测试文本" rows="3" placeholder="输入待匹配测试文本…"></textarea>
         <p v-if="!regexRes.ok" class="field-error" role="alert">{{ regexRes.error }}</p>
         <ul v-else-if="regexRes.matches.length" class="match-list">
           <li v-for="(m, idx) in regexRes.matches.slice(0, 12)" :key="idx">
@@ -224,9 +256,9 @@ const unitRes = computed(() =>
           <h2 class="panel-title">时间戳转换 & UUID 生成</h2>
           <button class="btn btn-soft btn-xs" type="button" @click="refreshTsNow">填入当前时间戳</button>
         </div>
-        <input v-model="tsInput" class="input numeric" placeholder="输入 10/13 位时间戳或 2026-11-15 12:00:00" />
+        <input v-model="tsInput" class="input numeric" aria-label="时间戳或日期时间" placeholder="时间戳或日期时间" />
         <p v-if="!tsRes.ok" class="field-error" role="alert">{{ tsRes.error }}</p>
-        <dl v-else class="kv-grid numeric">
+        <dl v-else class="kv-grid time-values numeric">
           <div><dt>秒级 (s)</dt><dd>{{ tsRes.seconds }}</dd></div>
           <div><dt>毫秒级 (ms)</dt><dd>{{ tsRes.milliseconds }}</dd></div>
           <div><dt>本地时间</dt><dd>{{ tsRes.local }}</dd></div>
@@ -243,27 +275,27 @@ const unitRes = computed(() =>
         </div>
       </section>
 
-      <section class="panel glass rim">
+      <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'codec' }">
         <div class="panel-head">
           <h2 class="panel-title">URL / Base64 编解码</h2>
-          <div class="segmented">
+          <div class="segmented codec-modes">
             <button type="button" :class="{ 'is-active': codecMode === 'url-enc' }" @click="codecMode = 'url-enc'">URL 编码</button>
             <button type="button" :class="{ 'is-active': codecMode === 'url-dec' }" @click="codecMode = 'url-dec'">URL 解码</button>
             <button type="button" :class="{ 'is-active': codecMode === 'base64-enc' }" @click="codecMode = 'base64-enc'">Base64 编码</button>
             <button type="button" :class="{ 'is-active': codecMode === 'base64-dec' }" @click="codecMode = 'base64-dec'">Base64 解码</button>
           </div>
         </div>
-        <textarea v-model="codecInput" class="input code-area" rows="3" placeholder="输入原文或编码文本…"></textarea>
+        <textarea v-model="codecInput" class="input code-area" aria-label="原文或编码文本" rows="3" placeholder="输入原文或编码文本…"></textarea>
         <p v-if="!codecRes.ok" class="field-error" role="alert">{{ codecRes.error }}</p>
         <div v-else class="codec-output">
           <code class="numeric">{{ codecRes.output }}</code>
           <button class="btn btn-soft btn-xs" type="button" @click="wb.copyText(codecRes.output)">复制</button>
         </div>
       </section>
-    </div>
+    </template>
 
     <!-- 2. 产品与设计 -->
-    <div v-else-if="activeGroup === 'design'" class="tool-grid">
+    <template v-else-if="activeGroup === 'design'">
       <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'contrast' }">
         <div class="panel-head">
           <h2 class="panel-title">WCAG 色彩对比度与格式转换</h2>
@@ -274,14 +306,14 @@ const unitRes = computed(() =>
             <span>文字前景色</span>
             <div class="color-row">
               <input v-model="fgHex" type="color" class="color-picker" aria-label="文字前景色选择器" />
-              <input v-model="fgHex" class="input numeric" maxlength="7" />
+              <input v-model="fgHex" class="input numeric" aria-label="前景色十六进制值" maxlength="7" />
             </div>
           </label>
           <label class="field">
             <span>背景底色</span>
             <div class="color-row">
               <input v-model="bgHex" type="color" class="color-picker" aria-label="背景底色选择器" />
-              <input v-model="bgHex" class="input numeric" maxlength="7" />
+              <input v-model="bgHex" class="input numeric" aria-label="背景色十六进制值" maxlength="7" />
             </div>
           </label>
         </div>
@@ -330,10 +362,10 @@ const unitRes = computed(() =>
           </div>
         </div>
       </section>
-    </div>
+    </template>
 
     <!-- 3. 学术与学习 -->
-    <div v-else-if="activeGroup === 'study'" class="tool-grid">
+    <template v-else-if="activeGroup === 'study'">
       <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'gpa-calc' }">
         <div class="panel-head">
           <h2 class="panel-title">GPA 加权绩点计算器</h2>
@@ -349,10 +381,10 @@ const unitRes = computed(() =>
         </div>
         <div class="course-list">
           <div v-for="(c, idx) in gpaCourses" :key="idx" class="course-row">
-            <input v-model="c.name" class="input" placeholder="课程名称" />
-            <input v-model.number="c.credit" class="input numeric" type="number" min="0.5" max="20" step="0.5" placeholder="学分" />
-            <input v-model.number="c.score" class="input numeric" type="number" min="0" max="100" placeholder="百分制" />
-            <button class="btn-icon btn-xs is-danger" type="button" :disabled="gpaCourses.length <= 1" @click="gpaCourses.splice(idx, 1)">
+            <input v-model="c.name" class="input" :aria-label="`课程 ${idx + 1} 名称`" placeholder="课程名称" />
+            <label class="field"><span>学分</span><input v-model.number="c.credit" class="input numeric" type="number" min="0.5" max="20" step="0.5" /></label>
+            <label class="field"><span>成绩（百分制）</span><input v-model.number="c.score" class="input numeric" type="number" min="0" max="100" /></label>
+            <button class="btn-icon is-danger" type="button" :aria-label="`删除课程 ${idx + 1}`" :disabled="gpaCourses.length <= 1" @click="gpaCourses.splice(idx, 1)">
               <img :src="asset('assets/icons/trash.svg')" alt="删除" />
             </button>
           </div>
@@ -373,7 +405,7 @@ const unitRes = computed(() =>
         <div class="form-grid">
           <label class="field"><span>作者</span><input v-model="citeFields.author" class="input" /></label>
           <label class="field"><span>发表年份</span><input v-model="citeFields.year" class="input numeric" /></label>
-          <label class="field"><span>文献题名</span><input v-model="citeFields.title" class="input" /></label>
+          <label class="field cite-title"><span>文献题名</span><input v-model="citeFields.title" class="input" /></label>
           <label class="field"><span>期刊 / 出版社</span><input v-model="citeFields.source" class="input" /></label>
           <label class="field"><span>页码（可选）</span><input v-model="citeFields.pages" class="input numeric" placeholder="如 112-119" /></label>
         </div>
@@ -382,10 +414,10 @@ const unitRes = computed(() =>
           <button class="btn btn-primary btn-sm" type="button" @click="wb.copyText(citeText)">复制标准引文</button>
         </div>
       </section>
-    </div>
+    </template>
 
     <!-- 4. 自由职业与经营 -->
-    <div v-else-if="activeGroup === 'finance'" class="tool-grid">
+    <template v-else-if="activeGroup === 'finance'">
       <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'quote-calc' }">
         <div class="panel-head">
           <h2 class="panel-title">项目报价与时薪反推计算</h2>
@@ -417,18 +449,18 @@ const unitRes = computed(() =>
         </label>
         <div class="phase-list">
           <div v-for="(p, idx) in splitRes" :key="idx" class="phase-row">
-            <input v-model="contractPhases[idx].name" class="input" />
-            <input v-model.number="contractPhases[idx].pct" class="input numeric pct-input" type="number" min="0" max="100" />
+            <input v-model="contractPhases[idx].name" class="input" :aria-label="`第 ${idx + 1} 期名称`" />
+            <label class="phase-percent"><input v-model.number="contractPhases[idx].pct" class="input numeric pct-input" type="number" min="0" max="100" :aria-label="`第 ${idx + 1} 期比例（%）`" />%</label>
             <strong class="numeric phase-amt">¥{{ p.amount.toLocaleString() }}</strong>
             <button class="btn btn-soft btn-xs" type="button" @click="pushPhaseTodo(p)">推待办</button>
             <button class="btn btn-primary btn-xs" type="button" @click="recordPhaseIncome(p)">记入账</button>
           </div>
         </div>
       </section>
-    </div>
+    </template>
 
     <!-- 5. 通用效率 -->
-    <div v-else class="tool-grid">
+    <template v-else>
       <section class="panel glass rim" :class="{ 'is-highlight': activeSubTool === 'date-diff' }">
         <div class="panel-head">
           <h2 class="panel-title">日期天数与工作日推算</h2>
@@ -480,17 +512,21 @@ const unitRes = computed(() =>
           <strong>{{ unitRes.ok ? `${unitRes.result} ${unitTo}` : unitRes.error }}</strong>
         </div>
       </section>
+    </template>
     </div>
   </div>
 </template>
 
 <style scoped>
+.page-head { align-items: flex-start; }
+.page-head > div { flex: 1; min-width: 0; }
+.group-description, .short-label { display: none; }
 .group-tabs {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--s2);
 }
 .group-tab {
-  display: flex; flex-direction: column; gap: 3px; text-align: left;
-  padding: 12px 14px; border-radius: 12px;
+  display: flex; flex-direction: column; gap: var(--s1); text-align: left; min-width: 0;
+  padding: var(--s3); border-radius: var(--radius-control); min-height: 44px;
   border: 1px solid var(--line); background: var(--surface);
   color: var(--ink-soft);
   transition: border-color var(--motion-fast), background-color var(--motion-fast);
@@ -500,28 +536,35 @@ const unitRes = computed(() =>
   border-color: var(--brand); background: var(--brand-pale); color: var(--brand-deep);
 }
 .group-tab strong { font-size: var(--text-body); font-weight: 700; }
-.group-tab small { font-size: 11px; color: var(--muted); line-height: 1.4; }
+.group-tab small { font-size: var(--text-meta); color: var(--muted); line-height: 1.5; }
 
 .tool-grid {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--shell-gap);
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--shell-gap); align-items: start;
 }
-.is-highlight { border-color: var(--brand); }
+.tool-grid .panel { min-width: 0; overflow-wrap: anywhere; container: tool / inline-size; }
+.tool-grid .is-highlight { border-color: var(--brand); box-shadow: var(--ring); }
+.panel-head { flex-wrap: wrap; gap: var(--s2); }
+.input { min-width: 0; }
+.segmented { min-width: 0; }
+.segmented button:focus-visible { outline-offset: -2px; }
 .tool-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.inline-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--ink-soft); cursor: pointer; }
+.inline-check { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-sm); color: var(--ink-soft); cursor: pointer; }
+.inline-check input { margin: 0; }
 .two-pane { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.code-area { font-family: var(--font-numeric); font-size: 12px; line-height: 1.55; }
+.code-area { font-family: var(--font-numeric); font-size: var(--text-sm); line-height: 1.55; }
 .tool-meta { margin: 8px 0 0; font-size: var(--text-meta); color: var(--muted); }
 
 .regex-bar { display: flex; gap: 8px; margin-bottom: 8px; }
 .code-inline { font-family: var(--font-numeric); flex: 1; }
-.flags-input { flex: 0 0 72px; text-align: center; }
+.flags-label { display: flex; align-items: center; gap: var(--s2); font-size: var(--text-sm); color: var(--ink-soft); }
+.flags-input { flex: 0 0 84px; width: 84px; text-align: center; padding-inline: var(--s2); }
 .match-list {
   list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px;
 }
 .match-list li {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 6px 10px; border-radius: 8px; background: var(--surface-soft); border: 1px solid var(--line);
-  font-size: 12px;
+  font-size: var(--text-meta);
 }
 .match-list code { color: var(--brand-deep); font-weight: 700; }
 
@@ -532,17 +575,17 @@ const unitRes = computed(() =>
 .kv-grid > div {
   padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-soft);
 }
-.kv-grid dt { font-size: 11px; color: var(--muted); }
-.kv-grid dd { margin: 3px 0 0; font-size: var(--text-body); font-weight: 700; color: var(--ink); word-break: break-all; }
-.kv-grid dd.is-strong { color: var(--brand-deep); font-size: 18px; }
+.kv-grid dt { font-size: var(--text-meta); color: var(--muted); }
+.kv-grid dd { margin: 3px 0 0; font-size: var(--text-body); font-weight: 700; color: var(--ink); }
+.kv-grid dd.is-strong { color: var(--brand-deep); font-size: var(--text-lg); }
 
 .uuid-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .uuid-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: var(--text-meta); color: var(--muted); }
-.uuid-list { display: grid; gap: 6px; }
+.uuid-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .uuid-chip {
   text-align: left; padding: 6px 10px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--surface-soft);
-  font-size: 12px; color: var(--ink-soft);
+  font-size: var(--text-meta); color: var(--ink-soft); overflow-wrap: anywhere;
 }
 .uuid-chip:hover { border-color: var(--brand); color: var(--brand-deep); }
 
@@ -551,22 +594,22 @@ const unitRes = computed(() =>
   margin-top: 10px; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--line); background: var(--surface-soft);
 }
-.codec-output code { flex: 1; font-size: 12px; word-break: break-all; }
+.codec-output code { flex: 1; font-size: var(--text-meta); word-break: break-all; }
 
 .color-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .color-row { display: flex; gap: 8px; align-items: center; }
-.color-picker { width: 42px; height: 38px; padding: 2px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; }
-.ratio-badge { font-size: 18px; color: var(--brand-deep); }
+.color-picker { width: 44px; height: 44px; flex-shrink: 0; padding: 2px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; }
+.ratio-badge { font-size: var(--text-lg); color: var(--brand-deep); }
 .contrast-preview {
   margin-top: 12px; padding: 16px; border-radius: 12px; border: 1px solid var(--line);
   display: flex; flex-direction: column; gap: 4px;
 }
-.contrast-preview span { font-size: 12px; opacity: .88; }
+.contrast-preview span { font-size: var(--text-meta); opacity: .88; }
 .wcag-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px;
 }
 .wcag-grid > div {
-  padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); font-size: 12px; font-weight: 600;
+  padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); font-size: var(--text-meta); font-weight: 600;
 }
 .wcag-grid .is-pass { background: var(--brand-pale); color: var(--brand-deep); border-color: transparent; }
 .wcag-grid .is-fail { background: var(--coral-pale); color: var(--coral); border-color: transparent; }
@@ -576,18 +619,19 @@ const unitRes = computed(() =>
   display: grid; grid-template-columns: 110px 120px minmax(0, 1fr); align-items: center; gap: 10px;
   padding: 7px 10px; border-radius: 8px; background: var(--surface-soft); border: 1px solid var(--line);
 }
-.scale-row code { font-size: 12px; color: var(--brand-deep); }
-.scale-row span { font-size: 12px; color: var(--muted); }
-.scale-row strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scale-row code { font-size: var(--text-meta); color: var(--brand-deep); }
+.scale-row span { font-size: var(--text-meta); color: var(--muted); }
+.scale-row strong { line-height: 1.4; }
 
 .gpa-summary {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
   padding: 12px; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--line); margin-bottom: 12px;
 }
-.gpa-summary small { display: block; font-size: 11px; color: var(--muted); }
+.gpa-summary small { display: block; font-size: var(--text-meta); color: var(--muted); }
 .gpa-summary strong { font-size: 20px; font-weight: 800; color: var(--ink); }
 .course-list { display: flex; flex-direction: column; gap: 7px; }
-.course-row { display: grid; grid-template-columns: 1.5fr .7fr .7fr auto; gap: 6px; align-items: center; }
+.course-row { display: grid; grid-template-columns: minmax(0, 1fr) 88px 110px auto; gap: var(--s2); align-items: end; }
+.cite-title { grid-column: 1 / -1; }
 
 .cite-box {
   margin-top: 12px; padding: 12px; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--line);
@@ -596,13 +640,14 @@ const unitRes = computed(() =>
 .cite-box p { margin: 0; font-size: var(--text-body); line-height: 1.6; }
 
 .phase-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-.phase-row { display: grid; grid-template-columns: 1.3fr 68px 100px auto auto; gap: 6px; align-items: center; }
-.pct-input { text-align: center; }
+.phase-row { display: grid; grid-template-columns: minmax(0, 1fr) 102px 100px auto auto; gap: var(--s2); align-items: center; }
+.phase-percent { display: flex; align-items: center; gap: var(--s1); color: var(--muted); }
+.pct-input { text-align: center; padding-inline: var(--s2); }
 .phase-amt { text-align: right; font-size: var(--text-sm); color: var(--brand-deep); }
 
 .conv-result {
   margin-top: 14px; padding: 14px; border-radius: 10px; background: var(--brand-pale);
-  display: flex; align-items: baseline; justify-content: space-between;
+  display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--s2);
 }
 .conv-result small { font-size: var(--text-meta); color: var(--brand-deep); }
 .conv-result strong { font-size: 22px; font-weight: 800; color: var(--brand-deep); }
@@ -612,12 +657,49 @@ const unitRes = computed(() =>
 .mt-10 { margin-top: 10px; }
 .fx-field { margin-top: 10px; max-width: 240px; }
 
-@media (max-width: 980px) {
-  .group-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tool-grid { grid-template-columns: 1fr; }
+@container workbench (max-width: 920px) {
+  .group-tab { justify-content: center; align-items: center; text-align: center; padding: var(--s1); }
+  .group-tab small { display: none; }
+  .group-description { display: block; }
+  .tool-grid { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 640px) {
-  .group-tabs, .two-pane, .color-inputs, .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
-  .phase-row { grid-template-columns: 1fr 72px 1fr; }
+@container workbench (max-width: 580px) {
+  .page-head { position: relative; }
+  .page-head .badge { position: absolute; right: 0; top: 2px; }
+  .page-head h1 { padding-right: 80px; }
+  .group-tabs { gap: var(--s1); }
+  .group-tab strong span:first-child, .full-title { display: none; }
+  .short-label { display: inline; }
+  .tool-grid .panel { padding: var(--s4); }
+}
+@container tool (max-width: 540px) {
+  .phase-row { grid-template-columns: minmax(0, 1fr) 102px; }
+  .phase-amt { grid-column: 1 / -1; text-align: left; font-weight: 750; }
+  .phase-row + .phase-row { border-top: 1px solid var(--line); padding-top: var(--s3); }
+  .scale-row { grid-template-columns: auto minmax(0, 1fr); }
+  .scale-row span { text-align: end; }
+  .scale-row strong { grid-column: 1 / -1; }
+}
+@container tool (max-width: 450px) {
+  .codec-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .codec-modes button { padding-inline: var(--s1); }
+  .two-pane, .color-inputs, .form-grid, .wcag-grid { grid-template-columns: minmax(0, 1fr); }
+  .form-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .form-grid-3 .field:first-child { grid-column: 1 / -1; }
+  .course-row { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+  .course-row > .input { grid-column: 1 / -1; }
+  .course-row + .course-row { border-top: 1px solid var(--line); padding-top: var(--s3); }
+  .course-row .field span { font-size: var(--text-meta); }
+}
+@container tool (max-width: 380px) {
+  .regex-bar { flex-direction: column; }
+  .time-values > div:nth-child(n+3) { grid-column: 1 / -1; }
+}
+@media (max-width: 860px), (pointer: coarse) {
+  .input, .btn, .segmented button, .inline-check, .uuid-chip { min-height: 44px; }
+  .two-pane .code-area { max-height: min(32dvh, 176px); }
+  .btn-icon { width: 44px; height: 44px; }
+  .tool-actions { gap: var(--s2); }
+  .segmented button { padding-inline: var(--s2); }
 }
 </style>

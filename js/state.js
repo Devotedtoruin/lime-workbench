@@ -2,9 +2,10 @@
 import { DEFAULT_SETTINGS } from './core.js';
 import { HABIT_LIMITS } from './habits.js';
 
-export const CURRENT_STATE_VERSION = 6;
+// Older tabs must lock rather than discard ledger sources and per-session focus alerts.
+export const CURRENT_STATE_VERSION = 7;
 export const STATE_VERSION = CURRENT_STATE_VERSION;
-export const SUPPORTED_STATE_VERSIONS = Object.freeze([1, 2, 3, 4, 5, 6]);
+export const SUPPORTED_STATE_VERSIONS = Object.freeze([1, 2, 3, 4, 5, 6, 7]);
 export const MAX_BACKUP_CHARS = 2_000_000;
 
 // The same bounds apply to live input and backup validation (lengths are UTF-16 code units).
@@ -473,16 +474,28 @@ function todo(value, ctx, path) {
 }
 
 function ledgerEntry(value, ctx, path) {
-  const obj = record(value, ['id', 'type', 'amount', 'note', 'cat', 'date'], ctx, path);
+  const obj = record(value, ['id', 'type', 'amount', 'note', 'cat', 'date', 'templateId', 'projectId'], ctx, path);
   if (obj === BAD) return BAD;
   const id = required(obj, 'id', idNumber, ctx, path);
   const type = required(obj, 'type', choice(['income', 'expense']), ctx, path);
   const amount = required(obj, 'amount', number(0.000001, 1_000_000_000), ctx, path);
   const date = required(obj, 'date', dateKey, ctx, path);
   if ([id, type, amount, date].includes(BAD)) return BAD;
-  return { id, type, amount, date,
+  const entry = { id, type, amount, date,
     note: field(obj, 'note', text(TEXT_LIMITS.ledgerNote), '记一笔', ctx, path),
     cat: field(obj, 'cat', text(TEXT_LIMITS.ledgerCategory, true), '', ctx, path) };
+  // Legacy rows have no source. Recover the money even if optional provenance is damaged.
+  if (has(obj, 'templateId')) {
+    const templateId = taskId(obj.templateId, ctx, `${path}.templateId`);
+    if (templateId !== BAD) entry.templateId = templateId;
+  }
+  if (has(obj, 'projectId')) {
+    // Legacy companion IDs are opaque strings; never truncate one into another project.
+    const projectId = type === 'income' && !has(obj, 'templateId')
+      ? text(MAX_BACKUP_CHARS)(obj.projectId, ctx, `${path}.projectId`) : invalid(ctx, `${path}.projectId`);
+    if (projectId !== BAD) entry.projectId = projectId;
+  }
+  return entry;
 }
 
 function waterEntry(value, ctx, path) {
@@ -613,6 +626,13 @@ function reminder(value, ctx, path) {
 const PENDING_ALERT_KEYS = ['sourceKind', 'sourceId', 'label', 'text', 'icon', 'dueAt',
   'snoozedUntil', 'taskId'];
 
+export function isFocusSourceId(id) {
+  if (id === 'focus') return true; // Existing single-slot alerts remain actionable.
+  if (typeof id !== 'string') return false;
+  const stamp = Number(id.slice(6));
+  return Number.isSafeInteger(stamp) && stamp >= 0 && stamp <= MAX_TIMESTAMP && id === `focus-${stamp}`;
+}
+
 function pendingAlert(value, ctx, path) {
   const obj = record(value, PENDING_ALERT_KEYS, ctx, path);
   if (obj === BAD) return BAD;
@@ -629,7 +649,7 @@ function pendingAlert(value, ctx, path) {
     snoozedUntil: required(obj, 'snoozedUntil', nullableTimestamp, ctx, path)
   };
   if (Object.values(result).includes(BAD)) return BAD;
-  if (result.sourceKind === 'focus' && result.sourceId !== 'focus') {
+  if (result.sourceKind === 'focus' && result.sourceId !== 'focus' && result.sourceId !== `focus-${result.dueAt}`) {
     return invalid(ctx, `${path}.sourceId`);
   }
   if (has(obj, 'taskId')) {
@@ -706,7 +726,7 @@ function focus(value, ctx, path) {
 /**
  * Normalize an already-parsed state. Default: repair stored data by dropping malformed entries
  * and replacing invalid fields with defaults. { strict: true } rejects on the first invalid field.
- * Both modes migrate unversioned/version-1/version-2/version-3/version-4 states to the current version-6 shape.
+ * Both modes migrate unversioned and supported legacy states to the current shape.
  */
 export function normalizeState(raw, { strict = false } = {}) {
   const ctx = { strict };

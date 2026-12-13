@@ -507,7 +507,7 @@ function parseEvery(parts, now) {
   for (const part of parts) {
     const intent = parseCommand(part, now);
     if (!intent) return null;
-    intents.push(intent);
+    intents.push({ source: part, intent });
   }
   return intents;
 }
@@ -547,13 +547,13 @@ function segmentCommands(text, now) {
       // swallowed the following instruction.
       const rest = walk(tail, depth + 1);
       if (rest) {
-        const result = [first, ...rest];
+        const result = [{ source: head, intent: first }, ...rest];
         cache.set(key, result);
         return result;
       }
       const second = parse(tail);
       if (second) {
-        const result = [first, second];
+        const result = [{ source: head, intent: first }, { source: tail, intent: second }];
         cache.set(key, result);
         return result;
       }
@@ -570,7 +570,7 @@ function segmentCommands(text, now) {
  * conjunctions separate complete intents, or when every part on both sides of a unit/whitespace
  * boundary is independently valid. “明天下午三点开会” therefore stays one task.
  */
-export function parseCommandList(raw, now = new Date()) {
+export function parseCommandSegments(raw, now = new Date()) {
   const text = String(raw || '').trim();
   if (!text) return [];
   // A single command may also swallow the next one (`午饭28元喝水300ml` is parsed by the ledger
@@ -581,6 +581,12 @@ export function parseCommandList(raw, now = new Date()) {
   );
   if (separated) return separated;
   return segmentCommands(text, now) || [];
+}
+
+// The UI can retain the original words of failed items without reimplementing the
+// segmentation rules; callers that only need actions keep their existing API.
+export function parseCommandList(raw, now = new Date()) {
+  return parseCommandSegments(raw, now).map(segment => segment.intent);
 }
 
 /** 一句话预览，给用户看"我理解成了什么" */

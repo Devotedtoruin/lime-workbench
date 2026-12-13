@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
+import { reviewDayKey as dayKey, taskCompletionDay } from '../../js/review.js';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { STANDUP_POLISH_STYLES, polishStandupWithAI } from '../lib/ai-assist.js';
@@ -14,11 +15,6 @@ const polishStyle = ref('report'); // 'report' | 'concise' | 'review'
 const aiPolishedPreview = ref(null);
 const lastPolishBackup = ref(null);
 
-const dayKey = date => {
-  const d = new Date(date);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
-
 const today = computed(() => new Date(`${wb.todayStr.value}T00:00:00`));
 const weekStart = computed(() => {
   const d = new Date(today.value);
@@ -28,11 +24,12 @@ const weekStart = computed(() => {
 
 // Keep previews and outbound AI context bounded without undercounting the report totals.
 const completed = computed(() => {
-  const start = (range.value === 'week' ? weekStart.value : today.value).getTime();
-  const end = new Date(today.value);
-  end.setDate(end.getDate() + 1);
-  const until = end.getTime();
-  return wb.state.todos.filter(t => t.done && t.completedAt >= start && t.completedAt < until);
+  const end = wb.todayStr.value;
+  const start = range.value === 'week' ? dayKey(weekStart.value) : end;
+  return wb.state.todos.filter(task => {
+    const day = taskCompletionDay(task);
+    return day >= start && day <= end;
+  });
 });
 const doneCount = computed(() => completed.value.length);
 const doingCount = computed(() => wb.openTodayTasks.value.length);
@@ -379,7 +376,7 @@ function downloadArchived(item) {
           </div>
           <p v-if="aiPolishedPreview.hint" class="standup-ai-hint">
             <span>{{ aiPolishedPreview.hint }}</span>
-            <button type="button" class="link-inline-btn" @click="wb.goto('me')">前往设置</button>
+            <button type="button" class="link-inline-btn" @click="wb.openEntity({ page: 'me', kind: 'settings', entityId: 'settings-ai' })">前往设置</button>
           </p>
           <div class="standup-ai-body">
             <div>

@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
+import { useEntityFocus } from '../composables/useEntityFocus.js';
 import {
   WEBSITE_CATEGORIES,
   WEBSITE_CATALOG,
@@ -36,7 +37,7 @@ const form = reactive({
 function openEditor(link = null) {
   formError.value = '';
   if (link) {
-    const meta = wb.getLinkMeta(link.url);
+    const meta = wb.getLinkMeta(link.url, link.id);
     form.id = link.id;
     form.title = link.title || '';
     form.url = link.url || '';
@@ -91,7 +92,7 @@ function submitLink() {
 
 const enrichedLinks = computed(() =>
   (wb.state.links || []).map((link, index) => {
-    const meta = wb.getLinkMeta(link.url);
+    const meta = wb.getLinkMeta(link.url, link.id);
     return {
       ...link,
       orderIndex: index,
@@ -118,18 +119,26 @@ const categoryTabs = computed(() => {
   ];
 });
 
+const query = computed(() => searchQuery.value.trim().toLowerCase());
+function matchesQuery(item) {
+  return !query.value || [item.title, item.url, item.desc, item.category]
+    .some(value => String(value || '').toLowerCase().includes(query.value));
+}
+
+const { listRef, highlightedId } = useEntityFocus(wb, 'link', {
+  records: () => enrichedLinks.value,
+  reveal(link) {
+    if (activeCategory.value !== link.category) activeCategory.value = '全部';
+    if (!link.pinned) pinnedOnly.value = false;
+    if (!matchesQuery(link)) searchQuery.value = '';
+  }
+});
+
 const filteredLinks = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase();
   const list = enrichedLinks.value.filter(item => {
     if (activeCategory.value !== '全部' && item.category !== activeCategory.value) return false;
     if (pinnedOnly.value && !item.pinned) return false;
-    if (!q) return true;
-    return (
-      String(item.title || '').toLowerCase().includes(q) ||
-      String(item.url || '').toLowerCase().includes(q) ||
-      String(item.desc || '').toLowerCase().includes(q) ||
-      String(item.category || '').toLowerCase().includes(q)
-    );
+    return matchesQuery(item);
   });
   return [...list].sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.orderIndex - b.orderIndex);
 });
@@ -389,36 +398,35 @@ function initialOf(link) {
       <p v-else-if="!filteredLinks.length" class="empty-filter">
         当前筛选条件下没有匹配的网站书签。
       </p>
-      <div v-else class="groups-wrap">
+      <div v-else ref="listRef" class="groups-wrap">
         <div v-for="section in groupedSections" :key="section.category" class="group-block">
           <div class="group-head">
             <h3>{{ section.category }}</h3>
             <span class="numeric">{{ section.items.length }} 项</span>
           </div>
           <div class="site-grid">
-            <a
+            <article
               v-for="link in section.items"
               :key="link.id"
+              :data-entity-id="link.id"
+              tabindex="-1"
               class="site-card"
-              :class="{ 'is-pinned': link.pinned }"
-              :href="link.url"
-              target="_blank"
-              rel="noopener noreferrer"
-              @click="wb.recordLinkVisit(link.url)"
+              :class="{ 'is-pinned': link.pinned, 'is-highlighted': highlightedId === link.id }"
             >
               <div class="site-card-top">
                 <span class="site-initial" aria-hidden="true">{{ initialOf(link) }}</span>
-                <div class="site-title-wrap">
+                <a class="site-title-wrap" :href="link.url" target="_blank" rel="noopener noreferrer"
+                  @click="wb.recordLinkVisit(link.url, link.id)">
                   <strong>{{ link.title }}</strong>
                   <small>{{ hostOf(link.url) }}<template v-if="link.visits > 0"> · 访问 {{ link.visits }} 次</template></small>
-                </div>
-                <span class="site-card-actions" @click.prevent.stop>
+                </a>
+                <span class="site-card-actions">
                   <button
                     class="btn-icon btn-xs"
                     type="button"
                     :title="link.pinned ? '取消置顶' : '置顶此网站'"
                     :aria-label="link.pinned ? '取消置顶' : '置顶此网站'"
-                    @click.prevent.stop="wb.toggleLinkPin(link.url)"
+                    @click="wb.toggleLinkPin(link.url, link.id)"
                   >
                     <img class="pin-img" :class="{ 'is-pinned': link.pinned }" :src="asset('assets/icons/sparkles.svg')" alt="" />
                   </button>
@@ -427,7 +435,7 @@ function initialOf(link) {
                     type="button"
                     title="编辑书签"
                     aria-label="编辑书签"
-                    @click.prevent.stop="openEditor(link)"
+                    @click="openEditor(link)"
                   >
                     <img :src="asset('assets/icons/pencil.svg')" alt="" />
                   </button>
@@ -436,14 +444,14 @@ function initialOf(link) {
                     type="button"
                     title="删除书签"
                     aria-label="删除书签"
-                    @click.prevent.stop="wb.removeLinkRecord(link.id)"
+                    @click="wb.removeLinkRecord(link.id)"
                   >
                     <img :src="asset('assets/icons/trash.svg')" alt="" />
                   </button>
                 </span>
               </div>
               <p v-if="link.desc" class="site-desc">{{ link.desc }}</p>
-            </a>
+            </article>
           </div>
         </div>
       </div>
@@ -484,7 +492,7 @@ function initialOf(link) {
 .cat-tab span { font-size: 11px; opacity: .75; }
 
 .catalog-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 10px;
   margin-top: 12px; max-height: 300px; overflow-y: auto;
 }
 .catalog-card {
@@ -510,9 +518,9 @@ function initialOf(link) {
 .group-head h3 { font-size: var(--text-md); font-weight: 700; color: var(--ink); margin: 0; }
 .group-head span { font-size: var(--text-meta); color: var(--muted); }
 
-.site-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.site-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 10px; }
 .site-card {
-  display: flex; flex-direction: column; gap: 6px;
+  position: relative; display: flex; flex-direction: column; gap: 6px;
   padding: 12px 14px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--surface-soft);
   text-decoration: none; color: var(--ink);
@@ -526,6 +534,7 @@ function initialOf(link) {
 .site-card.is-pinned {
   border-color: color-mix(in srgb, var(--brand) 32%, var(--line));
 }
+.site-card.is-highlighted { background: var(--brand-pale); box-shadow: var(--ring); }
 .site-card-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .site-initial {
   width: 34px; height: 34px; flex: 0 0 34px; border-radius: 9px;
@@ -533,11 +542,12 @@ function initialOf(link) {
   background: var(--surface); border: 1px solid var(--line);
   font-size: var(--text-body); font-weight: 750; color: var(--brand-deep);
 }
-.site-title-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.site-title-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; text-decoration: none; color: inherit; }
+.site-title-wrap::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
 .site-title-wrap strong { font-size: var(--text-body); font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .site-title-wrap small { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.site-desc { margin: 0; font-size: var(--text-meta); color: var(--ink-soft); line-height: 1.45; }
-.site-card-actions { display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity var(--motion-fast); }
+.site-desc { margin: 0; font-size: var(--text-meta); color: var(--ink-soft); line-height: 1.45; overflow-wrap: anywhere; }
+.site-card-actions { position: relative; display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity var(--motion-fast); }
 .site-card:hover .site-card-actions, .site-card:focus-within .site-card-actions { opacity: 1; }
 .pin-img { opacity: 0.45; transition: opacity var(--motion-fast); }
 .pin-img.is-pinned { opacity: 1; }
@@ -545,7 +555,12 @@ function initialOf(link) {
 @media (max-width: 820px) {
   .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat-cell:nth-child(3) { padding-left: 0; border-left: 0; }
-  .search-input { width: 100%; flex: 1; }
+  .filter-right { width: 100%; }
+  .search-input { min-width: 0; width: 100%; flex: 1; }
   .site-card-actions { opacity: 1; }
+}
+@media (max-width: 480px) {
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .catalog-panel .panel-head { flex-wrap: wrap; }
 }
 </style>

@@ -10,6 +10,9 @@
 //     palette makes the palette useless.
 //   - a query shorter than one character returns nothing; the palette shows shortcuts instead.
 
+import { SPORTS } from './sports.js';
+
+const SPORT_LABELS = new Map(SPORTS.map(sport => [sport.id, sport.label]));
 const LIMIT_PER_KIND = 5;
 const SNIPPET = 60;
 
@@ -28,9 +31,9 @@ function clip(text, at = SNIPPET) {
 
 /**
  * @param {string} query raw user input
- * @param {object} state  the v6 business state
+ * @param {object} state  the business state
  * @param {object} opts   { today: 'YYYY-MM-DD' }
- * @returns {{ kind: string, id: string, title: string, meta: string, page: string, action?: object }[]}
+ * @returns {{ kind: string, id: string, entityId: string | number, title: string, meta: string, page: string }[]}
  */
 export function searchAll(query, state, opts = {}) {
   const q = lower(query).trim();
@@ -47,6 +50,7 @@ export function searchAll(query, state, opts = {}) {
     out.push({
       kind: 'task',
       id: `task-${task.id}`,
+      entityId: task.id,
       title: clip(task.text, 80),
       meta: [
         task.done ? `已完成 · ${when}` : when,
@@ -96,6 +100,7 @@ export function searchAll(query, state, opts = {}) {
     out.push({
       kind: 'ledger',
       id: `ledger-${entry.id}`,
+      entityId: entry.id,
       title: clip(entry.note || entry.cat || '记账', 80),
       meta: `${sign}¥${Number(entry.amount || 0).toFixed(2)} · ${entry.date || ''}`,
       page: 'ledger'
@@ -108,19 +113,22 @@ export function searchAll(query, state, opts = {}) {
     out.push({
       kind: 'reminder',
       id: `reminder-${reminder.id}`,
+      entityId: reminder.id,
       title: clip(reminder.label || reminder.text, 80),
       meta: reminder.enabled === false ? '已暂停' : '提醒',
       page: 'calendar'
     });
   }
 
-  // Sport records.
+  // Match both the displayed name and the stored type (e.g. 跑步 and run).
   for (const record of state.sport || []) {
-    if (!has(record.type, q)) continue;
+    const label = SPORT_LABELS.get(record.type) ?? record.type;
+    if (!has(label, q) && !has(record.type, q)) continue;
     out.push({
       kind: 'sport',
       id: `sport-${record.id}`,
-      title: `${record.type} ${record.minutes} 分钟`,
+      entityId: record.id,
+      title: `${label} ${record.minutes} 分钟`,
       meta: record.date || '',
       page: 'sport'
     });
@@ -132,6 +140,7 @@ export function searchAll(query, state, opts = {}) {
     out.push({
       kind: 'link',
       id: `link-${link.id}`,
+      entityId: link.id,
       title: clip(link.title || link.url, 80),
       meta: clip(link.url, 50),
       page: 'bookmarks'

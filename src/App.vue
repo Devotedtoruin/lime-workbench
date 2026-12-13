@@ -153,7 +153,8 @@ watch(layer, (current, previous, onCleanup) => {
   coveredFocus.delete(current);
   const items = dialogFocusables(dialog);
   const target = items.includes(saved) ? saved :
-    items.find(el => el.matches('[autofocus],.rail-item,.command-row input')) || items[0];
+    items.find(el => el.matches('[autofocus],.rail-item[aria-current="page"],.command-row input')) ||
+    items.find(el => el.matches('.rail-item')) || items[0];
   target?.focus({ preventScroll: true });
 }, { flush: 'post' });
 
@@ -191,7 +192,7 @@ onBeforeUnmount(() => {
     <button class="btn btn-soft btn-sm" type="button" @click="wb.exportBackupData()">导出备份</button>
   </div>
 
-  <div class="shell" :inert="!!layer && layer.id !== 'drawer'" :class="{ 'rail-collapsed': wb.railCollapsed.value, 'is-readonly': wb.storageBlocked.value }">
+  <div class="shell" :inert="!!layer && layer.id !== 'drawer'" :class="{ 'rail-collapsed': wb.railCollapsed.value, 'is-readonly': wb.storageReadOnly.value }">
     <SideRail />
 
     <div class="content-col" :inert="layer?.id === 'drawer'">
@@ -312,6 +313,8 @@ onBeforeUnmount(() => {
 @media (max-width: 860px) {
   .shell, .shell.rail-collapsed {
     padding: env(safe-area-inset-top) 0 calc(84px + env(safe-area-inset-bottom));
+    /* Mobile uses an overlay drawer, so release desktop rail space immediately. */
+    transition: none;
   }
   .content-col { gap: 10px; padding: 10px max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left)); }
 }

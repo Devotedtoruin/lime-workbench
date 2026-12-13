@@ -7,10 +7,10 @@ const DAY = '2026-10-18';
 function state(over = {}) {
   return {
     todos: [
-      { id: 1, text: '写周报', done: true, date: DAY, time: '18:00', completedAt: Date.UTC(2026, 9, 18, 10) },
+      { id: 1, text: '写周报', done: true, date: DAY, time: '18:00', completedAt: new Date(2026, 9, 18, 10).getTime() },
       { id: 2, text: '对齐视觉', done: false, date: DAY, time: '14:30' },
       { id: 3, text: '明天的会', done: false, date: '2026-10-19', time: '' },
-      { id: 4, text: '提前完成的事', done: true, date: '2026-10-20', completedAt: Date.UTC(2026, 9, 18, 3) }
+      { id: 4, text: '提前完成的事', done: true, date: '2026-10-20', completedAt: new Date(2026, 9, 18, 3).getTime() }
     ],
     study: { [DAY]: 3300 },
     water: { [DAY]: [{ ml: 250 }, { ml: 500 }] },
@@ -29,6 +29,32 @@ test('review separates done, open and out-of-day completions', () => {
   assert.deepEqual(r.completed.map(t => t.text), ['写周报']);
   assert.deepEqual(r.open.map(t => t.text), ['对齐视觉']);
   assert.deepEqual(r.finishedElsewhere.map(t => t.text), ['提前完成的事']);
+});
+
+test('a Feb 2 task finished just before local midnight counts only on Feb 1', () => {
+  const todos = [{ id: 1, text: '提前交付', done: true, date: '2026-02-02', time: '09:00',
+    completedAt: new Date(2026, 1, 1, 23, 59, 59, 999).getTime() }];
+  const actual = reviewFor('2026-02-01', { todos });
+  assert.deepEqual(actual.finishedElsewhere, [{ id: 1, text: '提前交付', time: '09:00' }]);
+  assert.equal(reviewHeadline(actual), '完成 1 项');
+  const scheduled = reviewFor('2026-02-02', { todos });
+  assert.equal(scheduled.empty, true);
+  assert.equal(reviewHeadline(scheduled), '这一天没有记录');
+});
+
+test('only missing or invalid completion timestamps fall back to the schedule', () => {
+  const todos = [
+    { id: 1, done: true, date: DAY },
+    { id: 2, done: true, date: DAY, completedAt: '2026-10-17T12:00:00' },
+    { id: 3, done: true, date: DAY, completedAt: NaN },
+    { id: 4, done: true, date: DAY, completedAt: 0 },
+    { id: 5, done: true, date: DAY, completedAt: new Date(2026, 9, 19).getTime() },
+    { id: 6, done: false, date: DAY, completedAt: new Date(2026, 9, 19).getTime() }
+  ];
+  assert.deepEqual(reviewFor(DAY, { todos }).completed.map(t => t.id), [1, 2, 3]);
+  assert.deepEqual(reviewFor(DAY, { todos }).open.map(t => t.id), [6]);
+  assert.equal(reviewFor('2026-10-17', { todos }).empty, true);
+  assert.deepEqual(reviewFor('2026-10-19', { todos }).finishedElsewhere.map(t => t.id), [5]);
 });
 
 test('review reads focus, water, steps and sport from the day', () => {

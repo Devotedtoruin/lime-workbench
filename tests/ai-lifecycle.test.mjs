@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRenderer, nextTick, reactive, ref } from 'vue';
 import { compileScript, parse } from 'vue/compiler-sfc';
+import { STORAGE_KEY } from '../js/storage.js';
 import {
   AGENT_STORAGE_KEY, AGENT_SESSION_KEY, DEFAULT_AGENT, loadAgentConfig, saveAgentConfig,
   loadAgentSession, saveAgentSession, resetAgentConfig
@@ -87,6 +88,266 @@ function fixture(t, initial = config) {
   }
   return { calls, actions, messages, wb, mount };
 }
+
+// Use the real executor and storage limits for local commands. Isolate its singleton and clock.
+let instance = 0;
+async function quickFixture(t, initial = config) {
+  const { mount, calls } = fixture(t, initial);
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: new Date(2026, 9, 12, 10) });
+  const document = {
+    documentElement: { dataset: {}, style: { setProperty() {} } }, body: { dataset: {} },
+    addEventListener() {}, getElementById() {}, querySelectorAll() { return []; }
+  };
+  Object.assign(window, { localStorage, scrollTo() {} });
+  for (const [key, value] of Object.entries({
+    document, location: new URL('https://workbench.test/'), history: { pushState() {} }, requestAnimationFrame: fn => fn()
+  })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  }
+  const { useWorkbench } = await import(`../src/composables/useWorkbench.js?quick=${++instance}`);
+  window.wb = useWorkbench();
+  return { mount, calls, wb: window.wb, disk: () => JSON.parse(localStorage.getItem(STORAGE_KEY)) };
+}
+
+for (const [name, view] of [['Palette', Palette], ['Home', Home]]) {
+  test(`${name}: exact navigation beats todo parsing, without writing or calling AI`, async t => {
+    const { mount, calls, wb } = await quickFixture(t);
+    const ui = mount(view);
+    for (const [text, page] of [['打开待办', 'todo'], ['打开提醒', 'calendar']]) {
+      ui.props.open = true;
+      (ui.input || ui.quickText).value = text;
+      if (view === Palette) ui.onKeydown({ key: 'Enter', preventDefault() {} });
+      else ui.submitQuick();
+      assert.equal(wb.currentPage.value, page);
+      assert.deepEqual(wb.state.todos, []);
+      assert.equal(calls.length, 0);
+    }
+  });
+
+  test(`${name}: untimed todos and mixed scheduled requests persist exactly as previewed`, async t => {
+    const { mount, disk, calls } = await quickFixture(t);
+    const ui = mount(view);
+    for (const text of ['午饭28元；明天开会', '待办 写周报']) {
+      ui.props.open = true;
+      (ui.input || ui.quickText).value = text;
+      (ui.execute || ui.submitQuick)();
+    }
+    assert.deepEqual(disk().todos.map(r => [r.text, r.date, r.time, r.timed]), [
+      ['写周报', '2026-10-12', '', false], ['开会', '2026-10-13', '', false]
+    ]);
+    assert.deepEqual(disk().ledger.map(r => r.amount), [28]);
+    assert.equal(calls.length, 0);
+  });
+
+  test(`${name}: repeat confirmation and editing a failed item never replay a saved expense`, async t => {
+    const { mount, disk, wb } = await quickFixture(t);
+    const ui = mount(view);
+    const input = ui.input || ui.quickText;
+    const confirm = ui.execute || ui.submitQuick;
+    input.value = '午饭28元；喝水6000ml';
+    confirm();
+    assert.match(view === Home ? wb.toastMessage.value : ui.reply.value, /1–5000 ml/);
+    confirm();
+    assert.deepEqual(disk().ledger.map(row => row.amount), [28]);
+    assert.equal(input.value, '喝水6000ml');
+    if (view === Palette) {
+      assert.deepEqual(ui.intents.value.map(action => action.kind), ['water']);
+      assert.match(ui.reply.value, /失败|未写入|未执行/);
+    }
+    input.value = input.value.replace('6000', '600');
+    confirm();
+    assert.deepEqual(disk().ledger.map(row => row.amount), [28]);
+    assert.deepEqual(disk().water['2026-10-12'].map(row => row.ml), [600]);
+    assert.equal(input.value, '');
+  });
+
+  test(`${name}: AI suggestions require confirmation and only failed suggestions remain retryable`, async t => {
+    const { mount, calls, wb, actions } = fixture(t);
+    wb.execIntent = action => { actions.push(action.kind); return action.kind !== 'water'; };
+    const ui = mount(view);
+    (ui.input || ui.quickText).value = '帮我总结今天';
+    const pending = view === Palette ? ui.sendAI() : ui.triggerAiOmnibox();
+    calls[0].respond(chat('建议操作\nACTIONS: [{"kind":"ledger","type":"expense","amount":28},{"kind":"water","ml":250}]'));
+    await pending;
+    assert.deepEqual(actions, []);
+    const suggestions = () => view === Palette ? ui.intents.value : ui.aiParsedResult.value?.actions;
+    const stale = suggestions()[0];
+    const confirm = ui.execute || ui.executeAllAiActions;
+    confirm();
+    assert.deepEqual(suggestions()?.map(action => action.kind), ['water']);
+    if (view === Home) ui.executeAiAction(stale, 0);
+    confirm();
+    assert.deepEqual(actions, ['ledger', 'water', 'water']);
+    resetAgentConfig();
+    confirm();
+    assert.deepEqual(actions, ['ledger', 'water', 'water']);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test('Home: assistant questions and help never write or send silently; navigation is not an AI suggestion', async t => {
+  const { mount, calls, wb } = await quickFixture(t);
+  const ui = mount(Home);
+  const question = '帮我总结明天下午3点开会';
+  ui.quickText.value = question;
+  await nextTick();
+  ui.submitQuick();
+  assert.equal(wb.state.todos.length, 0);
+  assert.equal(ui.quickText.value, question);
+  assert.equal(calls.length, 0);
+  ui.quickForceTodo.value = true;
+  ui.submitQuick();
+  assert.equal(wb.state.todos[0].text, question);
+  assert.equal(wb.state.todos[0].date, wb.todayStr.value);
+  assert.equal(wb.state.todos[0].time, '');
+  assert.equal(wb.state.todos[0].timed, false);
+  ui.quickText.value = '午饭28元；喝水300ml';
+  await nextTick();
+  ui.toggleHelpPanel();
+  ui.submitQuick();
+  assert.equal(wb.state.ledger.length, 0);
+  ui.quickText.value = '打开提醒';
+  await nextTick();
+  ui.triggerAiOmnibox();
+  assert.equal(calls.length, 0);
+  assert.equal(ui.aiParsedResult.value, null);
+});
+
+test('Home: accepting one of two identical suggestions runs only that occurrence', async t => {
+  const { mount, actions } = fixture(t);
+  const ui = mount(Home);
+  const suggestion = { kind: 'water', payload: { ml: 250 } };
+  ui.aiParsedResult.value = { mode: 'llm', actions: [suggestion, suggestion] };
+  ui.executeAiAction(ui.aiParsedResult.value.actions[1], 1);
+  assert.equal(actions.length, 1);
+  assert.equal(ui.aiParsedResult.value.actions.length, 1);
+});
+
+test('Home: closing the offline suggestion tray after one success leaves only the other editable command', async t => {
+  const { mount, calls, disk } = await quickFixture(t, { ...config, provider: 'none' });
+  const ui = mount(Home);
+  ui.quickText.value = '午饭28元；喝水6000ml';
+  await ui.triggerAiOmnibox();
+  assert.equal(ui.aiParsedResult.value.mode, 'local');
+  const ledger = ui.aiParsedResult.value.actions[0];
+  ui.executeAiAction(ledger, 0);
+  assert.deepEqual(ui.aiParsedResult.value.actions.map(a => a.kind), ['water']);
+  assert.equal(ui.quickText.value, '喝水6000ml');
+  ui.aiParsedResult.value = null;
+  ui.quickText.value = ui.quickText.value.replace('6000', '300');
+  ui.submitQuick();
+  assert.deepEqual(disk().ledger.map(row => row.amount), [28]);
+  assert.deepEqual(disk().water['2026-10-12'].map(row => row.ml), [300]);
+  assert.equal(calls.length, 0);
+});
+
+test('Palette: explicit arrow selection opens a search result even with a write preview', async t => {
+  const { mount, actions, wb, calls } = fixture(t);
+  const opened = [];
+  wb.openEntity = item => opened.push(item.id);
+  wb.state.notes = [{ id: 8, title: '午饭28元' }, { id: 9, title: '午饭28元的收据' }];
+  const ui = mount(Palette);
+  const press = key => ui.onKeydown({ key, preventDefault() {} });
+  ui.input.value = '午饭28元';
+  await nextTick();
+  press('ArrowDown');
+  press('Enter');
+  assert.deepEqual(opened, ['note-8']);
+  ui.props.open = true;
+  ui.input.value = '收据';
+  press('Enter');
+  assert.deepEqual(opened, ['note-8', 'note-9']);
+  assert.deepEqual(actions, []);
+  assert.equal(calls.length, 0);
+});
+
+test('Palette: same-query refresh and reordering preserve the chosen result, not the write preview', t => {
+  const { mount, actions, wb } = fixture(t);
+  const opened = [];
+  wb.openEntity = item => opened.push(item.id);
+  wb.state.notes = [{ id: 8, title: '午饭28元' }];
+  const ui = mount(Palette);
+  const press = key => ui.onKeydown({ key, preventDefault() {} });
+  ui.input.value = '午饭28元';
+  press('ArrowDown');
+  wb.state.todos = [{ id: 4, text: '其他标签页更新' }];
+  assert.equal(ui.activeResult.value?.id, 'note-8');
+  wb.state.todos = [{ id: 4, text: '午饭28元' }];
+  press('Enter');
+  assert.deepEqual(opened, ['note-8']);
+  assert.deepEqual(actions, []);
+});
+
+test('Palette: losing a result never converts Enter to another target, a write or an AI request', t => {
+  const { mount, actions, wb, calls } = fixture(t);
+  const opened = [];
+  wb.openEntity = item => opened.push(item.id);
+  const ui = mount(Palette);
+  const press = key => ui.onKeydown({ key, preventDefault() {} });
+  wb.state.notes = [{ id: 8, title: '午饭28元收据' }, { id: 9, title: '午饭28元收据' }];
+  ui.input.value = '午饭28元';
+  press('ArrowDown');
+  wb.state.notes = [wb.state.notes[1]];
+  press('Enter');
+  assert.deepEqual(actions, []);
+  assert.deepEqual(opened, []);
+  press('ArrowDown');
+  press('Enter');
+  assert.deepEqual(opened, ['note-9']);
+
+  ui.props.open = true;
+  ui.input.value = '收据';
+  assert.equal(ui.activeResult.value?.id, 'note-9');
+  wb.state.notes = [];
+  press('Enter');
+  assert.equal(calls.length, 0);
+  assert.equal(ui.props.open, true);
+  ui.input.value = '午饭32元';
+  press('Enter');
+  assert.deepEqual(actions.map(action => action.payload.amount), [32]);
+});
+
+test('Palette: an AI response cannot displace a result chosen during the request', async t => {
+  const { mount, actions, wb, calls } = fixture(t);
+  const opened = [];
+  wb.openEntity = item => opened.push(item.id);
+  const ui = mount(Palette);
+  ui.input.value = '帮我总结今天';
+  const pending = ui.sendAI();
+  wb.state.notes = [{ id: 8, title: ui.input.value }, { id: 9, title: ui.input.value }];
+  ui.onKeydown({ key: 'ArrowDown', preventDefault() {} });
+  assert.equal(ui.activeResult.value?.id, 'note-9');
+  calls[0].respond(chat());
+  await pending;
+  ui.onKeydown({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(opened, ['note-9']);
+  assert.deepEqual(actions, []);
+});
+
+test('Palette: bare water shortcut describes an input, not a prefilled quantity', t => {
+  const ui = fixture(t).mount(Palette);
+  ui.input.value = '喝水';
+  assert.deepEqual(ui.shortcut.value.payload, { field: 'water' });
+  const description = ui.describeShortcut(ui.shortcut.value);
+  assert.match(description, /饮水/);
+  assert.doesNotMatch(description, /预填|一杯/);
+});
+
+test('Palette: held Enter does not confirm a newly arrived suggestion or repeat the request', async t => {
+  const { mount, actions, calls } = fixture(t);
+  const ui = mount(Palette);
+  ui.input.value = '帮我总结今天';
+  const pending = ui.sendAI();
+  calls[0].respond(chat());
+  await pending;
+  ui.onKeydown({ key: 'Enter', repeat: true, preventDefault() {} });
+  assert.deepEqual(actions, []);
+  assert.equal(calls.length, 1);
+  ui.onKeydown({ key: 'Enter', preventDefault() {} });
+  assert.deepEqual(actions.map(a => a.kind), ['water']);
+});
 
 test('explicit none stays offline with a saved key, URL edits, model chips and manual probes', async t => {
   const { mount, calls, wb } = fixture(t);
@@ -448,6 +709,22 @@ test('Standup counts the calendar week, not the preceding seven days or just the
   assert.match(report.aiPolishedPreview.value.highlights, /已完成（19 项）/);
   assert.match(report.aiPolishedPreview.value.highlights, /推进中（13 项）/);
   assert.equal(calls.length, 0);
+});
+
+test('Standup counts a cross-day completion once and falls back to the schedule for legacy tasks', t => {
+  const { mount, wb } = fixture(t);
+  wb.studySecondsOn = () => 0;
+  wb.state.todos = [
+    { id: 1, text: '提前完成', done: true, date: '2026-10-13', completedAt: new Date(2026, 9, 12, 23, 59).getTime() },
+    { id: 2, text: '旧任务', done: true, date: '2026-10-13' },
+    { id: 3, text: '下周计划', done: true, date: '2026-10-19' }
+  ];
+  const report = mount(Standup);
+  assert.deepEqual(report.done.value.map(t => t.text), ['提前完成']);
+  wb.todayStr.value = '2026-10-13';
+  assert.deepEqual(report.done.value.map(t => t.text), ['旧任务']);
+  report.range.value = 'week';
+  assert.deepEqual(report.done.value.map(t => t.text), ['提前完成', '旧任务']);
 });
 
 test('Home and Standup discard stale pending and visible previews on edit, reset and unmount', async t => {

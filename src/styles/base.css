@@ -90,6 +90,11 @@
   --sidebar-w: 240px;
   --sidebar-w-collapsed: 76px;
   --shell-gap: 16px;
+  --topbar-height: 60px;
+  --topbar-top: calc(var(--shell-gap) + env(safe-area-inset-top));
+  --topbar-clearance: calc(var(--topbar-top) + var(--topbar-height) + var(--s2));
+  --mobile-nav-bottom: calc(var(--s2) + env(safe-area-inset-bottom));
+  --mobile-nav-clearance: calc(76px + env(safe-area-inset-bottom));
   /* Was a hard 1440px, which left 400+ px of dead space on each side of a 2560 display while
      every panel stayed narrow. The content column now grows with the window; the grid inside
      decides how many columns fit. */
@@ -184,6 +189,13 @@
 /* ---------- 密度 ---------- */
 [data-density="standard"] { --shell-gap: 18px; }
 [data-density="comfortable"] { --shell-gap: 22px; }
+
+@media (max-width: 860px) {
+  :root {
+    --topbar-height: 54px;
+    --topbar-top: calc(var(--s2) + env(safe-area-inset-top));
+  }
+}
 
 /* Very wide screens: a 240px rail reads as a thin strip beside 1900px of content. Widen it in
    step with the content column so the two keep a similar visual weight. */

@@ -72,6 +72,34 @@ test('source keys include kind and acknowledgement is safe for an absent source'
   assert.deepEqual(absent, list);
 });
 
+test('snoozing one focus round never hides its successor, even after replay and reload', () => {
+  const a = alert(`focus-${T0}`, { sourceKind: 'focus', text: 'A', taskId: 1 });
+  const next = T0 + 60_000;
+  const b = alert(`focus-${next}`, { sourceKind: 'focus', text: 'B', taskId: 2, dueAt: next });
+  const delayed = snoozeAlert([a], 'focus', a.sourceId, T0);
+  const pendingAlerts = upsertAlerts(delayed, [b, a, b], next);
+  assert.deepEqual(pendingAlerts, [{ ...a, snoozedUntil: T0 + 300_000 }, b]);
+  const text = JSON.stringify({ ...defaultState(), pendingAlerts });
+  for (const { pendingAlerts: restored } of [parseStoredState(text), parseBackup(text)]) {
+    assert.deepEqual(visibleAlerts(restored, next), [b]);
+    assert.equal(nextUpcoming([], restored, next).sourceId, a.sourceId);
+    const remaining = ackAlert(restored, 'focus', b.sourceId);
+    assert.deepEqual(visibleAlerts(remaining, T0 + 300_000), delayed);
+  }
+});
+
+test('new and legacy focus IDs remain independent in a full 501-entry queue', () => {
+  const legacy = alert('focus', { sourceKind: 'focus', dueAt: T0 - 1 });
+  const current = alert(`focus-${T0}`, { sourceKind: 'focus' });
+  const list = freeze([legacy, current, ...Array.from({ length: 499 }, (_, i) => alert(`r-${i}`))]);
+  const next = alert(`focus-${T0 + 1}`, { sourceKind: 'focus', dueAt: T0 + 1 });
+  assert.throws(() => upsertAlert(list, next, T0 + 1), /capacity/i);
+  assert.deepEqual(upsertAlert(list, current, T0), list);
+  assert.deepEqual(ackAlert(list, 'focus', current.sourceId), [legacy, ...list.slice(2)]);
+  assert.deepEqual(ackAlert(list, 'focus', 'focus'), list.slice(1));
+  assert.throws(() => visibleAlerts([current, current], T0), /duplicate/i);
+});
+
 test('upsert updates the same source in stable order without mutating alert/list or unrelated records', () => {
   const list = freeze([alert('first'), alert('second')]);
   const emitted = Object.freeze(alert('first', { dueAt: T0 + 60_000, label: '再次喝水' }));
@@ -219,7 +247,11 @@ test('alert API rejects invalid data, duplicate sources, sparse arrays and acces
     { ...alert(), unknown: true }
   ];
   for (const item of bad) assert.throws(() => upsertAlert([], item, T0));
-  assert.throws(() => ackAlert([], 'focus', 'other'), /source/i);
+  for (const id of ['other', 'focus-', 'focus-01', 'focus-NaN', `focus-${Date.UTC(2101, 0, 1) + 1}`]) {
+    assert.throws(() => ackAlert([], 'focus', id), /source/i);
+    assert.throws(() => snoozeAlert([], 'focus', id, T0), /source/i);
+  }
+  assert.throws(() => upsertAlert([], alert(`focus-${T0 + 1}`, { sourceKind: 'focus' }), T0), /sourceId/);
   assert.throws(() => ackAlert([], 'reminder', '../unsafe'), /source/i);
   assert.throws(() => visibleAlerts([alert(), alert()], T0), /duplicate/i);
   const sparse = [alert()];

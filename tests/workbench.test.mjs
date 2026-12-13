@@ -6,6 +6,7 @@ import { STORAGE_KEY } from '../js/storage.js';
 import { EXT_STORAGE_KEY } from '../js/extension-store.js';
 import { APPEARANCE_STORAGE_KEY } from '../js/appearance.js';
 import { AGENT_STORAGE_KEY } from '../js/agent.js';
+import { makeTimer } from '../js/reminders.js';
 
 // Exercise the real Vue singleton, persistence boundaries and handlers, not a parallel model.
 let instance = 0;
@@ -36,7 +37,24 @@ async function fixture(t, { main, ext, start = '2027-01-31T12:00:00', denied = f
     addEventListener, documentElement: { dataset: {}, style: { setProperty() {} } }, body: { dataset: {} },
     getElementById() {}, querySelectorAll() { return []; }, createElement() { return { click() {} }; }
   };
-  const env = { document, window: { localStorage: storage, addEventListener }, location: { search: '' }, localStorage: storage };
+  const location = new URL('https://workbench.test/');
+  const history = {
+    stack: [{ state: null, url: location.href }], cursor: 0,
+    get entries() { return this.stack.slice(1).map(entry => entry.state.page); },
+    get state() { return this.stack[this.cursor].state; },
+    pushState(state, _, url) {
+      this.stack.splice(++this.cursor, Infinity, { state, url: String(url) });
+      location.href = url;
+    },
+    replaceState(state, _, url) { this.stack[this.cursor] = { state, url: String(url) }; location.href = url; },
+    go(delta) {
+      this.cursor += delta;
+      const entry = this.stack[this.cursor];
+      location.href = entry.url;
+      events.popstate({ state: entry.state });
+    }
+  };
+  const env = { document, window: { localStorage: storage, addEventListener, scrollTo() {} }, location, history, localStorage: storage };
   for (const [name, value] of Object.entries(env)) {
     const prev = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { configurable: true, value });
@@ -465,6 +483,332 @@ test('daily templates and auto-post use one write and distinguish income from ex
   assert.equal(wb.state.ledger.length, 2);
   assert.equal(wb.state.settings.ledgerTemplates.length, 2);
   assert.match(wb.toastMessage.value, /保存失败/);
+});
+
+test('manual entries and two equal daily bills are independent; each template posts only once per date', async t => {
+  const { wb, disk, load } = await fixture(t);
+  const row = { note: '午餐', amount: 12, frequency: 'daily' };
+  assert.ok(wb.addLedgerRecord(row));
+  for (const name of ['公司', '家里']) assert.ok(wb.addLedgerTemplate({ ...row, name }));
+  const data = disk();
+  assert.equal(data.ledger.length, 3);
+  assert.deepEqual(data.ledger.map(r => r.templateId), [...data.settings.ledgerTemplates.map(r => r.id), undefined]);
+  data.settings.ledgerTemplates[0].lastPosted = '';
+  assert.ok(await wb.importBackupFile(new Blob([JSON.stringify(data)])));
+  const reopened = await load();
+  assert.equal(reopened.autoPostLedgerTemplates(), 0);
+  const [daily] = reopened.state.settings.ledgerTemplates;
+  assert.equal(reopened.applyLedgerTemplate(daily), false);
+  assert.equal(disk().ledger.length, 3);
+  assert.ok(reopened.applyLedgerTemplate(daily, '2027-01-30'));
+  assert.equal(reopened.applyLedgerTemplate(daily, '2027-01-30'), false);
+  assert.ok(reopened.addLedgerTemplate({ ...row, name: '任意使用', frequency: 'manual' }));
+  const [manual] = reopened.state.settings.ledgerTemplates;
+  assert.ok(reopened.applyLedgerTemplate(manual));
+  assert.ok(reopened.applyLedgerTemplate(manual));
+  assert.equal(disk().ledger.length, 6);
+});
+
+test('project payment: delete and undo synchronize both stores, and old undo cannot double-pay', async t => {
+  const { wb, disk, extensions, load, storage } = await fixture(t);
+  const project = wb.addProject({ name: '订单', amount: 41 });
+  assert.ok(wb.recordProjectPaymentToLedger(project));
+  const [entry] = disk().ledger;
+  assert.equal(entry.projectId, project.id);
+  const reopened = await load();
+  for (const key of [EXT_STORAGE_KEY, STORAGE_KEY]) {
+    storage.fail = key;
+    assert.equal(reopened.deleteLedgerRecord(entry.id), false);
+    assert.deepEqual(disk().ledger, [entry]);
+    assert.ok(extensions().projects[0].paidRecorded);
+  }
+  storage.fail = '';
+  assert.ok(reopened.deleteLedgerRecord(entry.id));
+  assert.equal(extensions().projects[0].paidRecorded, false);
+  assert.equal(extensions().projects[0].paidAt, 0);
+  assert.equal(disk().ledger.length, 0);
+  reopened.updateProject(project.id, { name: '改名' });
+  reopened.triggerUndo();
+  assert.deepEqual(disk().ledger, [entry]);
+  assert.equal(extensions().projects[0].name, '改名');
+  assert.ok(extensions().projects[0].paidRecorded);
+  assert.ok(reopened.deleteLedgerRecord(entry.id));
+  assert.ok(reopened.recordProjectPaymentToLedger(project));
+  reopened.triggerUndo();
+  assert.equal(disk().ledger.length, 1);
+  assert.notEqual(disk().ledger[0].id, entry.id);
+});
+
+test('a main-only restore cannot double-pay on undo or leave a restored project paid without its income', async t => {
+  const { wb, db, disk, extensions } = await fixture(t);
+  const project = wb.addProject({ name: '回款', amount: 55 });
+  assert.ok(wb.recordProjectPaymentToLedger(project));
+  const backup = new Blob([db.get(STORAGE_KEY)]);
+  const [entry] = disk().ledger;
+  assert.ok(wb.deleteLedgerRecord(entry.id));
+  assert.ok(await wb.importBackupFile(backup));
+  assert.ok(wb.deleteLedgerRecord(entry.id));
+  assert.ok(wb.recordProjectPaymentToLedger(project));
+  wb.triggerUndo();
+  assert.equal(disk().ledger.length, 1);
+  assert.ok(wb.deleteProject(project.id));
+  assert.ok(wb.updateLedgerRecord(disk().ledger[0].id, { type: 'expense' }));
+  wb.triggerUndo();
+  assert.equal(extensions().projects[0].paidRecorded, false);
+});
+
+test('an unreadable companion cannot be bypassed by deleting or unlinking project income', async t => {
+  const { wb, load, db, disk, extensions } = await fixture(t);
+  const project = wb.addProject({ name: '回款', amount: 55 });
+  assert.ok(wb.recordProjectPaymentToLedger(project));
+  const [entry] = disk().ledger;
+  const future = JSON.stringify({ ...extensions(), version: 99 });
+  db.set(EXT_STORAGE_KEY, future);
+  const reopened = await load();
+  assert.equal(reopened.updateLedgerRecord(entry.id, { type: 'expense' }), false);
+  assert.equal(reopened.deleteLedgerRecord(entry.id), false);
+  assert.deepEqual(disk().ledger, [entry]);
+  assert.equal(db.get(EXT_STORAGE_KEY), future);
+  assert.ok(reopened.addLedgerRecord({ amount: 40, note: '普通记账' }));
+});
+
+test('editing a payment preserves identity; converting to an expense releases only its own project', async t => {
+  const { wb, disk, extensions } = await fixture(t);
+  const a = wb.addProject({ name: '同名', amount: 10 });
+  const b = wb.addProject({ name: '同名', amount: 10 });
+  for (const p of [a, b]) assert.ok(wb.recordProjectPaymentToLedger(p));
+  const [entry] = disk().ledger;
+  assert.ok(wb.updateLedgerRecord(entry.id, { note: '更新' }));
+  assert.equal(disk().ledger[0].projectId, b.id);
+  assert.ok(wb.updateLedgerRecord(entry.id, { type: 'expense' }));
+  assert.equal(disk().ledger[0].projectId, undefined);
+  assert.deepEqual(extensions().projects.map(p => p.paidRecorded), [false, true]);
+});
+
+test('snoozed focus A survives B, including reload and completing task B', async t => {
+  const { wb, seconds, disk, load } = await fixture(t);
+  const [a, b] = ['甲', '乙'].map(text => wb.addTodo(text));
+  for (const row of [a, b]) {
+    wb.linkTaskToFocus(row.id);
+    assert.ok(wb.setFocusDuration(1, { start: true }));
+    seconds(60);
+    if (row === a) assert.ok(wb.handleAlert(wb.activeAlerts.value[0], 'snooze'));
+  }
+  const pending = disk().pendingAlerts;
+  assert.equal(pending.length, 2);
+  assert.notEqual(pending[0].sourceId, pending[1].sourceId);
+  const reloaded = await load();
+  assert.deepEqual(reloaded.activeAlerts.value.map(x => x.taskId), [b.id]);
+  assert.ok(reloaded.handleAlert(reloaded.activeAlerts.value[0], 'complete-task'));
+  assert.deepEqual(disk().pendingAlerts, [pending[0]]);
+  assert.ok(disk().todos.find(x => x.id === b.id).done);
+  assert.equal(disk().todos.find(x => x.id === a.id).done, false);
+});
+
+test('expired legacy focus with a blank label settles once, and due reminders fill only free slots', async t => {
+  const { wb: current, seconds, disk } = await fixture(t);
+  current.setFocusDuration(1, { start: true });
+  const saved = disk();
+  saved.focus.text = '  ';
+  assert.ok(await current.importBackupFile(new Blob([JSON.stringify(saved)])));
+  seconds(60);
+  assert.equal(disk().focus.running, false);
+  assert.ok(disk().pendingAlerts[0].text.trim());
+  assert.equal(disk().study['2027-01-31'], 60);
+  current.setFocusDuration(1, { start: true });
+  const timer = makeTimer('custom', 1);
+  current.state.reminders = Array.from({ length: 500 }, (_, i) => ({ ...timer, id: `timer-${i}` }));
+  seconds(60);
+  assert.equal(disk().pendingAlerts.length, 501);
+  assert.equal(disk().reminders.filter(r => r.enabled).length, 1);
+  assert.ok(current.handleAlert(current.state.pendingAlerts[0], 'ack'));
+  seconds(1);
+  assert.equal(disk().reminders.filter(r => r.enabled).length, 0);
+  assert.equal(disk().pendingAlerts.length, 501);
+  assert.equal(disk().study['2027-01-31'], 120);
+});
+
+test('bookmark identity isolates anchors, follows URL edits and survives undo and reload', async t => {
+  const { wb, load } = await fixture(t);
+  const url = 'https://docs.test/#';
+  for (const title of ['a', 'b']) assert.ok(wb.saveLinkRecord({ title, url: url + title, desc: title }));
+  const [a, b] = wb.state.links;
+  wb.recordLinkVisit(a.url, a.id);
+  wb.toggleLinkPin(a.url, a.id);
+  assert.equal(wb.getLinkMeta(a.url, a.id).desc, 'a');
+  assert.equal(wb.getLinkMeta(b.url, b.id).visits, 0);
+  assert.equal(wb.getLinkMeta(b.url, b.id).pinned, false);
+  assert.ok(wb.saveLinkRecord({ ...a, url: b.url }));
+  wb.removeLinkRecord(a.id);
+  wb.recordLinkVisit(b.url, b.id);
+  wb.triggerUndo();
+  const restored = await load();
+  const items = restored.state.links.map(l => restored.getLinkMeta(l.url, l.id));
+  assert.deepEqual(items.map(x => [x.desc, x.pinned, x.visits]), [['a', true, 1], ['b', false, 1]]);
+});
+
+test('legacy URL metadata transfers once, not to every fragment or a future re-add', async t => {
+  const { wb, load, db } = await fixture(t);
+  const url = 'https://docs.test/path';
+  assert.ok(wb.saveLinkRecord({ title: '旧', url }));
+  db.set(EXT_STORAGE_KEY, JSON.stringify({ linkMeta: { [url]: { pinned: true, visits: 5, desc: '历史' } } }));
+  const reopened = await load();
+  const [old] = reopened.state.links;
+  assert.equal(reopened.getLinkMeta(url).visits, 5);
+  assert.ok(reopened.saveLinkRecord({ title: '新', url: `${url}#b` }));
+  const second = reopened.state.links[1];
+  assert.equal(reopened.getLinkMeta(second.url, second.id).visits, 0);
+  reopened.recordLinkVisit(url, old.id);
+  assert.equal(reopened.getLinkMeta(url, old.id).visits, 6);
+  reopened.removeLinkRecord(old.id);
+  assert.ok(reopened.saveLinkRecord({ title: '再加', url }));
+  assert.equal(reopened.getLinkMeta(url).visits, 0);
+});
+
+test('deleted legacy bookmark metadata never binds to a new URL match or preset', async t => {
+  const urls = ['https://docs.test/a', 'https://docs.test/b'];
+  const linkMeta = Object.fromEntries(urls.map(url => [url, { pinned: true, visits: 7 }]));
+  const { wb, load } = await fixture(t, { ext: JSON.stringify({ linkMeta }) });
+  assert.ok(wb.saveLinkRecord({ title: '甲', url: urls[0] + '#other' }));
+  assert.equal(wb.importWebsitePresets([{ title: '乙', url: urls[1] }]), 1);
+  const reopened = await load();
+  for (const link of reopened.state.links) assert.equal(reopened.getLinkMeta(link.url, link.id).visits, 0);
+});
+
+test('navigation deduplicates history, guards unsaved work, clears targets and closes drawer on back', async t => {
+  const { wb, events } = await fixture(t);
+  wb.goto('home');
+  wb.goto('notes');
+  wb.goto('notes');
+  assert.deepEqual(history.entries, ['notes']);
+  const stop = wb.registerPageGuard(() => false);
+  assert.equal(wb.openEntity({ page: 'ledger', kind: 'ledger', entityId: 31 }), false);
+  assert.equal(wb.currentPage.value, 'notes');
+  assert.equal(wb.focusEntity.value.id, null);
+  events.popstate({ state: { page: 'home' } });
+  assert.equal(wb.currentPage.value, 'notes');
+  stop();
+  wb.openEntity({ page: 'todo', kind: 'task', entityId: 12 });
+  const first = wb.focusEntity.value;
+  wb.openEntity({ page: 'todo', kind: 'task', entityId: 13 });
+  wb.consumeFocusEntity(first);
+  assert.equal(wb.focusEntity.value.id, 13);
+  wb.mobileDrawerOpen.value = true;
+  events.popstate({ state: { page: 'notes' } });
+  assert.equal(wb.currentPage.value, 'notes');
+  assert.equal(wb.focusEntity.value.id, null);
+  assert.equal(wb.mobileDrawerOpen.value, false);
+});
+
+test('leaving before a lazy view mounts discards only the superseded prefill', async t => {
+  const { wb } = await fixture(t);
+  const shortcut = text => ({ kind: 'prefill', page: 'todo', payload: { text } });
+  assert.ok(wb.execShortcut(shortcut('旧的预填')));
+  assert.equal(wb.prefillState.todo.text, '旧的预填');
+  wb.goto('home');
+  wb.goto('todo');
+  assert.equal(wb.consumePrefill('todo'), null);
+  assert.ok(wb.execShortcut(shortcut('新的预填')));
+  assert.equal(wb.consumePrefill('todo').text, '新的预填');
+  assert.equal(wb.consumePrefill('todo'), null);
+});
+
+test('back interrupts an unfinished view transition including its queued destination', async t => {
+  const { wb, events } = await fixture(t);
+  wb.goto('todo');
+  const pending = [];
+  document.startViewTransition = cb => ({ finished: new Promise(resolve => pending.push(() => { cb(); resolve(); })) });
+  wb.goto('notes');
+  wb.goto('ledger');
+  events.popstate({ state: { page: 'home' } });
+  for (const finish of pending) { finish(); await nextTick(); }
+  assert.equal(wb.currentPage.value, 'home');
+  assert.deepEqual(history.entries, ['todo']);
+});
+
+test('a failed guard restores the history cursor, not a new page; guarded commits cannot race edits', async t => {
+  const { wb } = await fixture(t);
+  for (const page of ['notes', 'todo', 'ledger']) wb.goto(page);
+  history.go(-2);
+  let ready = false;
+  wb.registerPageGuard(() => ready);
+  history.go(1);
+  assert.equal(history.cursor, 1);
+  assert.deepEqual(history.entries, ['notes', 'todo', 'ledger']);
+  history.go(-1);
+  assert.equal(history.cursor, 1);
+  ready = true;
+  document.startViewTransition = () => assert.fail('guarded navigation must commit synchronously');
+  assert.ok(wb.goto('me'));
+  assert.equal(wb.currentPage.value, 'me');
+});
+
+test('role changes, widget visibility and layout resets compensate failed writes', async t => {
+  const { wb, db, storage, load } = await fixture(t);
+  const original = new Map(db);
+  for (const key of ['lime-blocks-layout-v2', STORAGE_KEY, EXT_STORAGE_KEY]) {
+    storage.fail = key;
+    assert.equal(wb.applyRoleFrame('developer', { seedLinks: true }), false);
+    assert.equal(wb.state.links.length, 0);
+    assert.equal(wb.currentRole.value.id, 'general');
+    assert.deepEqual(db, original);
+  }
+  storage.fail = '';
+  assert.ok(wb.addTodo('存储恢复'));
+  storage.fail = EXT_STORAGE_KEY;
+  assert.equal(wb.applyRoleFrame('developer'), false);
+  storage.fail = '';
+  assert.ok(wb.applyRoleFrame('developer'));
+  assert.equal(wb.storageBlocked.value, false);
+  wb.toggleBlockVisible('notes');
+  wb.setBlockSpan('tasks', 12);
+  assert.ok(wb.updateAppearance({ widgets: { ...wb.appearance.widgets, quick: false } }));
+  const before = new Map(db);
+  for (const key of [EXT_STORAGE_KEY, APPEARANCE_STORAGE_KEY]) {
+    storage.fail = key;
+    assert.equal(wb.resetBlocksLayout(), false);
+    assert.deepEqual(db, before);
+    assert.equal(wb.isBlockVisible('notes'), false);
+    assert.equal(wb.appearance.widgets.quick, false);
+  }
+  storage.fail = '';
+  assert.ok(wb.resetBlocksLayout());
+  const latest = await load();
+  assert.equal(latest.isBlockVisible('notes'), true);
+  assert.equal(latest.appearance.widgets.quick, true);
+  assert.ok(latest.applyRoleFrame('freelance'));
+  assert.equal(latest.visibleBlocks.value[3].id, 'charts');
+});
+
+test('a custom layout matching another preset stays custom across reloads until explicit reset', async t => {
+  const { wb, load, downloads } = await fixture(t);
+  wb.moveBlock('notes', -1);
+  wb.toggleBlockVisible('charts');
+  wb.toggleBlockVisible('ledger');
+  const desired = wb.visibleBlocks.value.map(b => b.id);
+  const desiredRole = await load();
+  assert.ok(desiredRole.applyRoleFrame('developer'));
+  assert.ok(desiredRole.exportBackupData({ full: true }));
+  assert.ok(desiredRole.resetBlocksLayout());
+  assert.ok(await desiredRole.importBackupFile(downloads[0]));
+  assert.ok((await load()).applyRoleFrame('general'));
+  assert.deepEqual((await load()).visibleBlocks.value.map(b => b.id), desired);
+});
+
+test('new dashboards lead with daily work; role changes preserve saved layout, hidden items and opt-in links', async t => {
+  const { wb, load } = await fixture(t);
+  assert.deepEqual(wb.visibleBlocks.value.slice(0, 2).map(b => b.id), ['tasks', 'reminders']);
+  assert.ok(wb.offWorkStatus.value.isRest);
+  wb.moveBlock('tasks', 1);
+  wb.setBlockSpan('tasks', 12);
+  wb.toggleBlockVisible('links');
+  const saved = wb.visibleBlocks.value.map(b => [b.id, b.span]);
+  const latest = await load();
+  assert.ok(latest.applyRoleFrame('developer'));
+  assert.deepEqual(latest.visibleBlocks.value.map(b => [b.id, b.span]), saved);
+  assert.equal(latest.state.links.length, 0);
+  latest.resetBlocksLayout();
+  assert.deepEqual(latest.visibleBlocks.value.slice(0, 2).map(b => b.id), ['tasks', 'reminders']);
 });
 
 test('quota failure backs off heartbeats and recovers credits without double counting', async t => {

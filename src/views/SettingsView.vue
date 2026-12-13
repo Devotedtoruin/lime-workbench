@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 import { readLocalImage } from '../../js/media.js';
@@ -30,10 +30,10 @@ const PAGE_NAMES = {
 };
 
 const roleOptions = computed(() => wb.ROLE_IDS.map(id => wb.ROLE_PROFILES[id]));
-const roleImportLinks = ref(true);
+const roleImportLinks = ref(false);
 
 function pickRoleInSettings(roleId) {
-  wb.applyRoleFrame(roleId, { applyLayout: true, seedLinks: roleImportLinks.value });
+  if (wb.applyRoleFrame(roleId, { seedLinks: roleImportLinks.value })) roleImportLinks.value = false;
 }
 
 function importRoleWebsitesOnly() {
@@ -48,9 +48,22 @@ const settingsSections = [
   { id: 'settings-ai', label: 'AI' },
   { id: 'settings-data', label: '数据' }
 ];
-function jumpTo(id) {
-  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  document.getElementById(id)?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+const activeSection = ref(settingsSections[0].id);
+watch(() => wb.focusEntity?.value, target => {
+  if (target?.kind !== 'settings' || !settingsSections.some(item => item.id === target.id)) return;
+  jumpTo(target.id);
+  wb.consumeFocusEntity(target);
+}, { immediate: true });
+
+async function jumpTo(id) {
+  activeSection.value = id;
+  await nextTick();
+  const heading = document.getElementById(id)?.querySelector('h2');
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  // A pinned navigation button can be used while deep in a long form.
+  if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: 'instant' });
 }
 
 /* ---------------- 形象 ---------------- */
@@ -437,28 +450,38 @@ function clearData() {
 </script>
 
 <template>
-  <div class="page-shell">
+  <div class="page-shell settings-page">
     <header class="page-head">
       <div>
         <h1>设置与美化</h1>
-        <p class="sub">个人形象、主题外观与本机数据管理。</p>
+        <p class="sub">选择分区调整工作台，切换分区会保留未保存的输入。</p>
       </div>
     </header>
 
     <nav class="settings-nav" aria-label="设置分区">
-      <button v-for="item in settingsSections" :key="item.id" type="button" @click="jumpTo(item.id)">
+      <button v-for="item in settingsSections" :key="item.id" type="button"
+        :aria-current="activeSection === item.id ? 'true' : undefined"
+        :aria-controls="item.id" @click="jumpTo(item.id)">
         {{ item.label }}
       </button>
     </nav>
 
     <!-- 职业身份与模块映射 -->
-    <section id="settings-role" class="panel glass rim">
+    <section v-show="activeSection === 'settings-role'" id="settings-role" class="panel glass rim">
       <div class="panel-head">
-        <div>
-          <h2 class="panel-title">职业角色与工作区模块</h2>
-          <p class="tiny role-sub-hint">不同职业身份将自动适配侧栏模块组合、移动端底栏快捷入口、首页 KPI 排序与 Bento 看板结构。</p>
-        </div>
+        <h2 class="panel-title">职业与导航</h2>
         <span class="badge badge-brand">{{ wb.currentRole.value.name }}</span>
+      </div>
+      <p class="tiny">选择角色后立即切换常用模块和快捷入口，保留自定义首页布局。</p>
+      <div class="role-settings-controls">
+        <label class="role-inline-check">
+          <input v-model="roleImportLinks" type="checkbox" class="checkbox" />
+          <span>本次切换时导入角色推荐网站</span>
+        </label>
+        <label class="role-inline-check">
+          <input type="checkbox" class="checkbox" :checked="wb.extState.showAllModules" @change="wb.toggleShowAllModules()" />
+          <span>侧栏始终显示全部 14 个模块</span>
+        </label>
       </div>
 
       <div class="role-cards-grid">
@@ -471,37 +494,26 @@ function clearData() {
           :aria-pressed="wb.currentRole.value.id === r.id"
           @click="pickRoleInSettings(r.id)"
         >
-          <div class="role-card-top">
+          <span class="role-card-top">
             <img :src="asset(`assets/icons/${r.icon}.svg`)" alt="" />
             <strong>{{ r.name }}</strong>
             <span class="role-card-tag">{{ r.badge }}</span>
-          </div>
-          <p class="role-card-desc">{{ r.tagline }}</p>
-          <p class="role-card-modules">
-            映射模块：{{ r.navPages.filter(p => p !== 'me').map(p => PAGE_NAMES[p] || p).join(' · ') }}
-          </p>
+          </span>
         </button>
       </div>
 
-      <div class="role-settings-controls">
-        <label class="role-inline-check">
-          <input
-            type="checkbox"
-            class="checkbox"
-            :checked="wb.extState.showAllModules"
-            @change="wb.toggleShowAllModules()"
-          />
-          <span>侧栏始终显示全部 14 个模块（关闭时仅展示当前职业常用模块）</span>
-        </label>
-        <label class="role-inline-check">
-          <input v-model="roleImportLinks" type="checkbox" class="checkbox" />
-          <span>切换角色时同步导入该角色推荐的常用网站</span>
-        </label>
-      </div>
+      <details class="role-details">
+        <summary>比较各角色的常用模块</summary>
+        <div v-for="r in roleOptions" :key="r.id">
+          <strong>{{ r.name }}</strong>
+          <p class="tiny">{{ r.tagline }}</p>
+          <p class="tiny">{{ r.navPages.filter(p => p !== 'me').map(p => PAGE_NAMES[p] || p).join(' · ') }}</p>
+        </div>
+      </details>
 
       <div class="actions-row">
         <button class="btn btn-soft btn-sm" type="button" @click="wb.resetBlocksLayout()">
-          <img :src="asset('assets/icons/rotate-ccw.svg')" alt="" />重新应用「{{ wb.currentRole.value.name }}」默认首页布局
+          <img :src="asset('assets/icons/rotate-ccw.svg')" alt="" />重置为当前角色的默认首页布局
         </button>
         <button class="btn btn-soft btn-sm" type="button" @click="importRoleWebsitesOnly">
           <img :src="asset('assets/icons/arrow-up-right.svg')" alt="" />导入当前角色推荐网站
@@ -510,7 +522,7 @@ function clearData() {
     </section>
 
     <!-- 形象 -->
-    <section id="settings-identity" class="panel glass rim">
+    <section v-show="activeSection === 'settings-identity'" id="settings-identity" class="panel glass rim">
       <div class="panel-head">
         <h2 class="panel-title">工作台与个人形象</h2>
         <span class="badge badge-brand">仅此设备 · 无需注册</span>
@@ -524,8 +536,8 @@ function clearData() {
         </span>
         <div class="identity-copy">
           <strong>{{ identity.workspaceName.trim() || '青柠工作台' }}</strong>
-          <small v-if="hasIdentityDraft">问候时称呼为「{{ identity.displayName.trim() || identity.avatar.trim() }}」· 侧边栏与顶栏都会显示这个头像</small>
-          <small v-else>还没有设置称呼和头像，首页只显示通用问候；设置后会显示在侧边栏与顶栏。</small>
+          <small v-if="identity.displayName.trim()">首页会称呼你为「{{ identity.displayName.trim() }}」。</small>
+          <small v-else>未设置称呼时，首页只显示通用问候。</small>
           <div class="identity-actions">
             <label class="btn btn-soft btn-sm file-btn" tabindex="0" role="button" aria-label="选择头像图片" @keydown.enter.prevent="avatarInput?.click()" @keydown.space.prevent="avatarInput?.click()">
               <img :src="asset('assets/icons/upload.svg')" alt="" />
@@ -562,7 +574,7 @@ function clearData() {
     </section>
 
     <!-- 主题与外观 -->
-    <section id="settings-appearance" class="panel glass rim">
+    <section v-show="activeSection === 'settings-appearance'" id="settings-appearance" class="panel glass rim">
       <div class="panel-head">
         <h2 class="panel-title">主题与外观</h2>
         <span class="badge">即时预览 · 自动保存</span>
@@ -592,6 +604,7 @@ function clearData() {
           type="button"
           class="theme-btn"
           :class="{ 'is-active': wb.appearance.theme === t.id }"
+          :aria-pressed="wb.appearance.theme === t.id"
           @click="wb.updateAppearance({ theme: t.id })"
         >
           <img :src="asset(`assets/icons/${t.icon}.svg`)" alt="" />
@@ -607,6 +620,7 @@ function clearData() {
           type="button"
           class="accent-dot"
           :class="{ 'is-active': wb.appearance.accent === a.id }"
+          :aria-pressed="wb.appearance.accent === a.id"
           :style="{ '--dot': a.color }"
           :aria-label="a.name"
           :title="a.name"
@@ -622,6 +636,7 @@ function clearData() {
           :key="c.id"
           type="button"
           :class="{ 'is-active': wb.appearance.cardStyle === c.id }"
+          :aria-pressed="wb.appearance.cardStyle === c.id"
           @click="wb.updateAppearance({ cardStyle: c.id })"
         >{{ c.name }}</button>
       </div>
@@ -633,6 +648,7 @@ function clearData() {
           :key="d.id"
           type="button"
           :class="{ 'is-active': wb.appearance.density === d.id }"
+          :aria-pressed="wb.appearance.density === d.id"
           @click="wb.updateAppearance({ density: d.id })"
         >{{ d.name }}</button>
       </div>
@@ -706,7 +722,7 @@ function clearData() {
     </section>
 
     <!-- 工作与目标 -->
-    <section id="settings-goals" class="panel glass rim">
+    <section v-show="activeSection === 'settings-goals'" id="settings-goals" class="panel glass rim">
       <div class="panel-head"><h2 class="panel-title">工作与生活目标</h2></div>
       <div class="form-grid">
         <label class="field"><span>默认上班时间</span><input v-model="work.onTime" class="input" type="time" /></label>
@@ -775,7 +791,7 @@ function clearData() {
     </section>
 
     <!-- AI -->
-    <section id="settings-ai" class="panel glass rim">
+    <section v-show="activeSection === 'settings-ai'" id="settings-ai" class="panel glass rim">
       <div class="panel-head">
         <h2 class="panel-title">AI 服务连接</h2>
         <span class="badge">{{ agentStatus }}</span>
@@ -802,15 +818,15 @@ function clearData() {
           <span>Base URL</span>
           <input v-model="agent.baseUrl" class="input" type="url" maxlength="2000" spellcheck="false" placeholder="如 https://api.openai.com/v1" />
         </label>
-        <label class="field">
-          <span>模型名称</span>
+        <div class="field">
+          <label class="field-label" for="agent-model">模型名称</label>
           <div class="model-input-row">
-            <input v-model="agent.model" class="input" maxlength="200" spellcheck="false" list="agent-model-options" placeholder="如 gpt-4o-mini / deepseek-chat" />
+            <input id="agent-model" v-model="agent.model" class="input" maxlength="200" spellcheck="false" list="agent-model-options" placeholder="如 deepseek-chat" />
             <button class="btn btn-soft btn-sm" type="button" :disabled="probeDisabled" @click="loadAgentModels">
               {{ agentModelsBusy ? '探测中…' : '探测可用模型' }}
             </button>
           </div>
-        </label>
+        </div>
       </div>
       <datalist id="agent-model-options">
         <option v-for="model in discoveredModels" :key="model" :value="model">{{ model }}</option>
@@ -823,6 +839,7 @@ function clearData() {
           type="button"
           class="model-chip"
           :class="{ 'is-active': agent.model === m }"
+          :aria-pressed="agent.model === m"
           @click="selectModelChip(m)"
         >
           {{ m }}
@@ -831,7 +848,7 @@ function clearData() {
       <p v-if="agentModelsReply" class="tiny">{{ agentModelsReply }}</p>
       <label class="ai-auto">
         <input v-model="agent.autoModels" type="checkbox" class="checkbox" />
-        保存配置后自动读取模型列表（仅请求 <code>/models</code>，不发送个人数据）
+        <span>保存配置后自动读取模型列表（仅请求 <code>/models</code>，不发送个人数据）</span>
       </label>
       <div class="actions-row">
         <button class="btn btn-primary" type="button" @click="saveAgent">保存配置</button>
@@ -847,7 +864,7 @@ function clearData() {
     </section>
 
     <!-- 数据 -->
-    <section id="settings-data" class="panel glass rim">
+    <section v-show="activeSection === 'settings-data'" id="settings-data" class="panel glass rim">
       <div class="panel-head"><h2 class="panel-title">数据与备份</h2></div>
       <p v-if="wb.storageReadOnly.value" class="tiny">当前存储只读，仅可导出原始主记录。文件可能需要修复或使用较新版本打开。</p>
       <p v-else class="tiny">主记录备份包含任务、账本、习惯和提醒等本机记录。完整备份还包含项目、子步骤、周期规则、预算、账单状态、日报归档、看板布局与外观偏好。两种备份均不包含日报草稿、AI 配置和会话。</p>
@@ -869,28 +886,30 @@ function clearData() {
 </template>
 
 <style scoped>
+/* The native time-picker fields also need the sticky nav's clearance when tabbing backwards. */
+:global(html:has(.settings-page)) { scroll-padding-top: calc(var(--topbar-clearance) + 54px); }
+.panel { min-width: 0; overflow-wrap: anywhere; }
+.panel-head { flex-wrap: wrap; gap: var(--s2); margin-bottom: var(--s3); }
+.panel-head .badge { flex: 0 0 auto; max-width: 100%; }
+.input { min-width: 0; }
+.btn { max-width: 100%; white-space: normal; }
+.checkbox { flex: 0 0 18px; margin: 0; }
 .settings-nav {
-  position: sticky; top: 84px; z-index: 5;
-  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
-  padding: 5px; border: 1px solid var(--line); border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  position: sticky; top: var(--topbar-clearance); z-index: 5;
+  display: grid; grid-template-columns: repeat(6, minmax(44px, 1fr)); gap: 2px;
+  padding: var(--s1); border: 1px solid var(--line); border-radius: var(--radius-card);
+  background: var(--surface);
   box-shadow: var(--shadow-sm);
-  width: fit-content;
+  width: min(100%, 480px); overflow-x: auto;
 }
 .settings-nav button {
-  min-height: 32px; padding: 0 13px; border: 0; border-radius: var(--radius-pill);
-  background: transparent; color: var(--muted); font-size: var(--text-sm); font-weight: 600;
+  min-height: 36px; padding: 0 var(--s1); border: 0; border-radius: var(--radius-control);
+  background: transparent; color: var(--muted); font-size: var(--text-body); font-weight: 600;
 }
 .settings-nav button:hover { background: var(--surface-soft); color: var(--ink); }
-.settings-nav button:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-section[id^="settings-"] { scroll-margin-top: 140px; }
-@media (max-width: 640px) {
-  .settings-nav { top: 76px; width: 100%; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
-  section[id^="settings-"] { scroll-margin-top: 124px; }
-  .settings-nav::-webkit-scrollbar { display: none; }
-  .settings-nav button { flex: 0 0 auto; }
-}
-.identity-row { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin-bottom: 16px; }
+.settings-nav button[aria-current] { background: var(--brand-pale); color: var(--brand-deep); font-weight: 750; }
+.settings-nav button:focus-visible, .segmented button:focus-visible { outline-offset: -2px; }
+.identity-row { display: flex; align-items: center; gap: var(--s4); flex-wrap: wrap; margin-bottom: var(--s4); }
 .identity-avatar {
   width: 76px; height: 76px; flex: 0 0 76px; border-radius: 22px; overflow: hidden;
   display: grid; place-items: center;
@@ -909,7 +928,8 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 .identity-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 /* Form fields stop widening past a readable measure: at 1878px three columns gave each input
    ~600px, so a short value sat in a very long box and the label was far from its end. */
-.form-grid { max-width: 1180px; }
+.form-grid { max-width: 1180px; gap: var(--s3); }
+.form-grid + .tiny, .tiny + .form-grid { margin-top: var(--s3); }
 .tiny { font-size: var(--text-sm); color: var(--muted); line-height: 1.7; }
 .actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 
@@ -982,24 +1002,23 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 .wallpaper-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
 .wallpaper-label { margin: 0 0 4px; }
 .wallpaper-tiny { margin: 0; }
-.role-sub-hint { margin: 2px 0 0; }
 .wallpaper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
-.shift-section { display: grid; gap: 14px; margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+.shift-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s4); margin-top: var(--s6); padding-top: var(--s5); border-top: 1px solid var(--line); }
 .shift-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .shift-head h3 { margin: 0 0 4px; font-size: var(--text-md); font-weight: 700; }
 .shift-head p { margin: 0; max-width: 54ch; color: var(--muted); font-size: var(--text-sm); line-height: 1.6; }
 .shift-date { min-width: 168px; }
-.shift-list { display: grid; gap: 8px; }
+.shift-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s2); }
 .shift-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
 .shift-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .shift-copy strong { font-size: var(--text-body); font-weight: 650; }
 .shift-copy small { font-size: var(--text-meta); color: var(--muted); }
 .shift-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .shift-empty { margin: 0; color: var(--muted); font-size: var(--text-sm); }
-.shift-form { display: grid; grid-template-columns: 1.25fr repeat(4, minmax(0, 1fr)) auto; gap: 8px; align-items: end; padding: 14px; border: 1px dashed var(--line-strong); border-radius: 14px; }
+.shift-form { display: grid; grid-template-columns: minmax(0, 1.25fr) repeat(4, minmax(0, 1fr)) auto; gap: var(--s2); align-items: end; padding: var(--s3); border: 1px dashed var(--line-strong); border-radius: var(--radius-control); }
 .shift-form .btn { align-self: end; }
-.shift-upcoming { display: grid; gap: 5px; padding-top: 6px; }
+.shift-upcoming { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding-top: 6px; }
 .shift-subtitle { margin: 0 0 2px; font-size: var(--text-meta); font-weight: 650; color: var(--muted); }
 .shift-upcoming-row { display: flex; align-items: center; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
 .shift-upcoming-row:last-child { border-bottom: 0; }
@@ -1010,11 +1029,11 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 .ai-auto { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; font-size: var(--text-meta); color: var(--muted); line-height: 1.6; }
 .ai-auto .checkbox { margin-top: 2px; }
 .ai-auto code { font-size: 0.95em; color: var(--ink-soft); }
-.model-input-row { display: flex; gap: 8px; align-items: center; }
-.model-input-row .input { flex: 1; min-width: 0; }
+.model-input-row { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+.model-input-row .input { flex: 1 1 196px; }
 .discovered-models { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .model-chip {
-  height: 26px; padding: 0 10px; border-radius: 6px;
+  min-height: 32px; max-width: 100%; padding: 0 10px; border-radius: 6px;
   border: 1px solid var(--line); background: var(--surface-soft);
   color: var(--ink-soft); font-size: var(--text-2xs); font-family: var(--font-numeric);
   cursor: pointer; transition: all var(--motion-fast);
@@ -1024,11 +1043,11 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 }
 
 .role-cards-grid {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(214px, 100%), 1fr)); gap: var(--s2);
 }
 .role-setting-card {
-  display: flex; flex-direction: column; gap: 6px; text-align: left;
-  padding: 12px 14px; border-radius: 12px;
+  min-height: 48px; text-align: left;
+  padding: var(--s2) 10px; border-radius: var(--radius-control);
   border: 1px solid var(--line); background: var(--surface-soft);
   color: var(--ink);
   transition: border-color var(--motion-fast), background-color var(--motion-fast);
@@ -1037,35 +1056,62 @@ section[id^="settings-"] { scroll-margin-top: 140px; }
 .role-setting-card.is-active {
   border-color: var(--brand); background: var(--brand-pale);
 }
-.role-card-top { display: flex; align-items: center; gap: 7px; }
+.role-card-top { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .role-card-top img { width: 16px; height: 16px; opacity: .8; }
 .role-card-top strong { font-size: var(--text-body); font-weight: 700; color: var(--ink); }
 .role-card-tag {
-  margin-left: auto; font-size: 11px; font-weight: 600; color: var(--muted);
+  margin-left: auto; font-size: var(--text-meta); font-weight: 600; color: var(--muted);
 }
 .role-setting-card.is-active .role-card-tag { color: var(--brand-deep); }
-.role-card-desc { margin: 0; font-size: var(--text-meta); color: var(--ink-soft); line-height: 1.5; }
-.role-card-modules { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.role-details { padding-top: var(--s2); }
+.role-details summary { cursor: pointer; color: var(--brand-deep); font-size: var(--text-sm); font-weight: 650; line-height: 2.6; }
+.role-details > div { padding-block: var(--s2); border-bottom: 1px solid var(--line); }
 .role-settings-controls {
-  display: flex; flex-direction: column; gap: 8px;
-  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
+  display: flex; flex-wrap: wrap; column-gap: var(--s5); margin-block: var(--s2) var(--s3);
 }
 .role-inline-check {
-  display: inline-flex; align-items: center; gap: 8px;
+  display: inline-flex; align-items: center; gap: var(--s2); min-height: 36px;
   font-size: var(--text-sm); color: var(--ink-soft); cursor: pointer;
 }
 
-@media (max-width: 1000px) {
-  .role-cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container workbench (max-width: 1000px) {
   .identity-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .shift-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-@media (max-width: 640px) {
-  .role-cards-grid { grid-template-columns: minmax(0, 1fr); }
+@container workbench (max-width: 640px) {
+  .panel { padding: var(--s4); }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+  #settings-goals .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #settings-goals .field:last-child { grid-column: 1 / -1; }
   .shift-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .shift-form .field:first-child, .shift-form .btn { grid-column: 1 / -1; }
   .shift-row { align-items: flex-start; flex-direction: column; }
   .shift-date { width: 100%; }
   .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .identity-grid { grid-template-columns: minmax(0, 1fr); }
+  .theme-btn { flex: 1 0 auto; padding-inline: var(--s2); }
+  .identity-avatar { width: 56px; height: 56px; flex-basis: 56px; border-radius: var(--radius-card); }
+  .shift-upcoming-row { flex-wrap: wrap; gap: var(--s2); }
+  .shift-upcoming-row span { order: 1; flex-basis: 100%; }
+  .shift-upcoming-row button { margin-left: auto; }
+}
+@container workbench (max-width: 390px) {
+  .settings-page .page-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .shift-form { grid-template-columns: minmax(0, 1fr); }
+  .theme-btn { flex-direction: column; gap: var(--s1); padding: var(--s2) var(--s1); }
+  .model-input-row .btn, .actions-row .btn, .wallpaper-actions .btn { flex: 1 1 auto; }
+  .role-settings-controls { margin-block: var(--s1) var(--s2); }
+}
+@container workbench (max-width: 340px) {
+  #settings-goals .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .shift-actions .btn { padding-inline: var(--s2); }
+}
+@media (max-width: 860px), (pointer: coarse) {
+  :global(html:has(.settings-page)) { scroll-padding-top: calc(var(--topbar-clearance) + 62px); }
+  .settings-nav button, .input, .btn, .theme-btn, .segmented button, .role-inline-check,
+  .model-chip, .ai-auto, .range { min-height: 44px; }
+  .role-details summary { line-height: 44px; }
+  .btn-icon, .accent-dot { width: 44px; height: 44px; flex-shrink: 0; }
+  .accent-row { gap: var(--s2); }
+  .segmented button { padding-inline: var(--s2); }
 }
 </style>

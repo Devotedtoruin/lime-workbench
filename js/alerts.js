@@ -1,5 +1,5 @@
 // Persistent attention queue. Pure functions only: callers decide when to save or notify.
-import { COLLECTION_LIMITS, normalizePendingAlert, validateText, TEXT_LIMITS } from './state.js';
+import { COLLECTION_LIMITS, isFocusSourceId, normalizePendingAlert, validateText, TEXT_LIMITS } from './state.js';
 
 export const MAX_PENDING_ALERTS = COLLECTION_LIMITS.pendingAlerts;
 const MAX_TIMESTAMP = Date.UTC(2101, 0, 1);
@@ -21,7 +21,7 @@ function checkNow(now) {
 
 function checkSource(sourceKind, sourceId) {
   if (!['reminder', 'focus'].includes(sourceKind) || !validSlug(sourceId, SLUG_RE) ||
-      (sourceKind === 'focus' && sourceId !== 'focus')) {
+      (sourceKind === 'focus' && !isFocusSourceId(sourceId))) {
     throw new TypeError('Invalid alert source');
   }
 }
@@ -46,6 +46,21 @@ function checkList(list) {
 /** Add/update one source without dropping other simultaneous alerts or an active snooze. */
 export function upsertAlert(list, alert, now) {
   return upsertAlerts(list, [alert], now);
+}
+
+// Full queues can still refresh a recurring reminder. Leave excess new sources
+// due so they can be delivered immediately after the user clears a slot.
+export function deliverableReminders(due, pending) {
+  if (due.length + pending.length <= MAX_PENDING_ALERTS) return due;
+  const queued = new Set(pending.filter(a => a.sourceKind === 'reminder').map(a => a.sourceId));
+  let free = MAX_PENDING_ALERTS - pending.length;
+  return due.filter(r => {
+    if (queued.has(r.id)) return true;
+    if (free <= 0) return false;
+    free--;
+    queued.add(r.id);
+    return true;
+  });
 }
 
 /** After sleep many reminders can be due at once. Validate/index the queue just once. */

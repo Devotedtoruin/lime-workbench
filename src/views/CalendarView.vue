@@ -1,7 +1,9 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
+import { useEntityFocus } from '../composables/useEntityFocus.js';
+import { useEntityPrefill, preventRepeatedSubmit } from '../composables/useEntityPrefill.js';
 import { PRESETS, TIMER_PRESETS } from '../../js/reminders.js';
 import { reviewFor, reviewHeadline } from '../../js/review.js';
 
@@ -11,6 +13,14 @@ const wb = useWorkbench();
 /* 日历 */
 const cursor = ref(new Date(wb.nowDate.value));
 const selectedDate = ref(wb.todayStr.value);
+const { listRef, highlightedId } = useEntityFocus(wb, 'reminder', {
+  records: () => wb.state.reminders,
+  reveal(reminder) {
+    if (reminder.kind !== 'once' || !reminder.date) return;
+    selectedDate.value = reminder.date;
+    cursor.value = new Date(`${reminder.date}T12:00:00`);
+  }
+});
 
 const monthLabel = computed(() => `${cursor.value.getFullYear()}年${cursor.value.getMonth() + 1}月`);
 // Index the records once per data change, not once per cell or selection change.
@@ -77,9 +87,9 @@ function addTaskOnSelected() {
 const schedule = reactive({ label: '', repeat: 'once', date: wb.todayStr.value, time: '18:00' });
 const scheduleError = ref('');
 
-onMounted(() => {
-  const prefill = wb.consumePrefill('reminder');
-  if (prefill?.label) schedule.label = prefill.label;
+const scheduleField = useEntityPrefill(wb, 'reminder', prefill => {
+  scheduleError.value = '';
+  if (prefill.label) schedule.label = prefill.label;
 });
 
 function addSchedule() {
@@ -275,7 +285,8 @@ function toggleSound() {
           <form class="schedule-form" novalidate @submit.prevent="addSchedule">
             <label class="field">
               <span>提醒事项</span>
-              <input v-model="schedule.label" class="input" :class="{ 'is-invalid': scheduleError }" maxlength="120" placeholder="例如：每日下班前复盘" @input="scheduleError = ''" />
+              <input ref="scheduleField" v-model="schedule.label" class="input" :class="{ 'is-invalid': scheduleError }" maxlength="120" placeholder="例如：每日下班前复盘"
+                @keydown.enter="preventRepeatedSubmit" @input="scheduleError = ''" />
             </label>
             <div class="schedule-row">
               <label class="field">
@@ -338,7 +349,7 @@ function toggleSound() {
     </div>
 
     <!-- 进行中的提醒 -->
-    <section class="panel glass rim">
+    <section ref="listRef" class="panel glass rim">
       <div class="panel-head"><h2 class="panel-title">进行中的提醒 <span class="badge">{{ wb.state.reminders.length }}</span></h2></div>
       <div v-if="!wb.state.reminders.length" class="empty">
         <span class="empty-art" aria-hidden="true"><img :src="asset('assets/icons/bell.svg')" alt="" /></span>
@@ -346,7 +357,8 @@ function toggleSound() {
         <p>选择上面的预设，或创建自己的提醒。</p>
       </div>
       <TransitionGroup v-else name="list-anim" tag="ul" class="rem-list">
-        <li v-for="r in wb.state.reminders" :key="r.id" class="rem-card" :class="{ completed: r.completed }">
+        <li v-for="r in wb.state.reminders" :key="r.id" :data-entity-id="r.id" tabindex="-1"
+          class="rem-card" :class="{ completed: r.completed, 'is-highlighted': highlightedId === r.id }">
           <span class="rem-icon" :style="{ '--tone': r.color || 'var(--brand)' }">
             <img :src="asset(`assets/img/${r.icon || 'bell'}.png`)" alt="" />
           </span>
@@ -460,6 +472,7 @@ function toggleSound() {
 .rem-card { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .rem-card:last-child { border-bottom: 0; }
 .rem-card.completed { opacity: .6; }
+.rem-card.is-highlighted { opacity: 1; background: var(--brand-pale); box-shadow: var(--ring); border-radius: 10px; }
 .rem-icon { width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center; border-radius: 11px; background: var(--surface-soft); border: 1px solid var(--line); }
 .rem-icon img { width: 22px; height: 22px; object-fit: contain; }
 .rem-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }

@@ -79,7 +79,10 @@ test('ROLE_PROFILES define valid icons, navPages, mobileTabs, kpiOrder, homeTool
       assert.equal(validKpis.has(kpi), true);
     }
 
-    assert.equal(profile.blocksLayout[0].id, 'role-hub');
+    assert.deepEqual(profile.blocksLayout.slice(0, 3), [
+      { id: 'tasks', span: 8 }, { id: 'reminders', span: 4 }, { id: 'role-hub', span: 12 }
+    ]);
+    assert.equal(profile.blocksLayout.reduce((sum, b) => sum + b.span, 0) % 12, 0);
     for (const blk of profile.blocksLayout) {
       assert.equal(validBlocks.has(blk.id), true);
       assert.equal([4, 6, 8, 12].includes(blk.span), true);
@@ -96,18 +99,18 @@ test('resolveRoleBlocks partitions all dashboard blocks without loss or duplicat
     assert.equal(resolved.blocks.length, DEFAULT_BLOCK_FIXTURE.length);
     const ids = resolved.blocks.map(b => b.id);
     assert.equal(new Set(ids).size, DEFAULT_BLOCK_FIXTURE.length);
-    assert.equal(ids[0], 'role-hub');
+    assert.deepEqual(ids.slice(0, 3), ['tasks', 'reminders', 'role-hub']);
     for (const hiddenId of resolved.hiddenBlocks) {
       assert.equal(ids.includes(hiddenId), true);
     }
   }
 
   const dev = resolveRoleBlocks('developer', DEFAULT_BLOCK_FIXTURE);
-  assert.equal(dev.blocks[1].id, 'tasks');
+  assert.equal(dev.blocks[3].id, 'notes');
   assert.equal(dev.hiddenBlocks.includes('charts'), true);
 
   const freelance = resolveRoleBlocks('freelance', DEFAULT_BLOCK_FIXTURE);
-  assert.equal(freelance.blocks[1].id, 'charts');
+  assert.equal(freelance.blocks[3].id, 'charts');
   assert.equal(freelance.hiddenBlocks.includes('matrix'), true);
 });
 

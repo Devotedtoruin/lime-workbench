@@ -45,14 +45,26 @@ function legacyState() {
   };
 }
 
-test('schema version 6 explicitly supports v1-v5 without accepting future or coercible versions', () => {
-  assert.equal(CURRENT_STATE_VERSION, 6);
-  assert.deepEqual(SUPPORTED_STATE_VERSIONS, [1, 2, 3, 4, 5, 6]);
+test('schema version 7 explicitly supports v1-v6 without accepting future or coercible versions', () => {
+  assert.equal(CURRENT_STATE_VERSION, 7);
+  assert.deepEqual(SUPPORTED_STATE_VERSIONS, [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(Object.isFrozen(SUPPORTED_STATE_VERSIONS), true);
   for (const version of SUPPORTED_STATE_VERSIONS) {
     assert.equal(parseBackup(encoded({ version, todos: [] })).version, CURRENT_STATE_VERSION);
   }
-  for (const version of [0, 7, '4', null, false, 2.5]) rejects({ version, todos: [] });
+  for (const version of [0, 8, '4', null, false, 2.5]) rejects({ version, todos: [] });
+});
+
+test('ledger sources survive round trips, retain legacy project IDs and never mix', () => {
+  const [row] = legacyState().ledger;
+  const income = { ...row, type: 'income', projectId: 'p'.repeat(129) };
+  for (const entry of [row, { ...row, templateId: 'daily-1' }, { ...row, templateId: 1 }, income]) {
+    const raw = encoded({ ledger: [entry] });
+    assert.deepEqual(parseBackup(raw).ledger, [entry]);
+    assert.deepEqual(parseStoredState(raw).ledger, [entry]);
+  }
+  for (const entry of [{ ...row, projectId: 'p' }, { ...row, templateId: '' }, { ...income, templateId: 1 },
+    { ...row, templateId: 0 }, { ...income, projectId: '' }, { ...income, projectId: 9 }]) rejects({ ledger: [entry] });
 });
 
 test('version 6 carries shift templates, per-day schedules and fixed ledger templates', () => {

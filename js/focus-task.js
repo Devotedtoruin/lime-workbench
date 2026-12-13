@@ -16,8 +16,7 @@ function selectedTask(state, expectedAlert) {
   try { expected = normalizePendingAlert(expectedAlert); } catch {
     throw commandError('FOCUS_TASK_STALE', 'invalid', '专注提醒无效，请重新打开提醒');
   }
-  if (expected.sourceKind !== 'focus' || expected.sourceId !== 'focus' ||
-      !Array.isArray(state?.pendingAlerts)) {
+  if (expected.sourceKind !== 'focus' || !Array.isArray(state?.pendingAlerts)) {
     throw commandError('FOCUS_TASK_STALE', 'source', '专注提醒已变化，请重新打开提醒');
   }
   // Treat repeated focus sources as ambiguous even if one happens to match the snapshot.

@@ -118,6 +118,12 @@ export const NOTE_TEMPLATES = Object.freeze([
   }
 ]);
 
+const DAILY_BLOCKS = [
+  { id: 'tasks', span: 8 },
+  { id: 'reminders', span: 4 },
+  { id: 'role-hub', span: 12 }
+];
+
 export const ROLE_PROFILES = Object.freeze({
   general: Object.freeze({
     id: 'general',
@@ -141,16 +147,14 @@ export const ROLE_PROFILES = Object.freeze({
       { id: 'json-fmt', label: 'JSON 格式化校验', group: 'dev' }
     ],
     blocksLayout: [
-      { id: 'role-hub', span: 12 },
-      { id: 'matrix', span: 8 },
-      { id: 'tasks', span: 4 },
+      ...DAILY_BLOCKS,
+      { id: 'matrix', span: 6 },
       { id: 'notes', span: 6 },
-      { id: 'links', span: 6 },
-      { id: 'charts', span: 8 },
-      { id: 'ledger', span: 4 },
-      { id: 'reminders', span: 4 },
+      { id: 'links', span: 4 },
       { id: 'rhythm', span: 4 },
-      { id: 'review', span: 4 }
+      { id: 'review', span: 4 },
+      { id: 'charts', span: 8 },
+      { id: 'ledger', span: 4 }
     ]
   }),
 
@@ -176,12 +180,10 @@ export const ROLE_PROFILES = Object.freeze({
       { id: 'timestamp', label: '时间戳转换 & UUID', group: 'dev' }
     ],
     blocksLayout: [
-      { id: 'role-hub', span: 12 },
-      { id: 'tasks', span: 6 },
+      ...DAILY_BLOCKS,
       { id: 'notes', span: 6 },
-      { id: 'links', span: 6 },
       { id: 'matrix', span: 6 },
-      { id: 'reminders', span: 4 },
+      { id: 'links', span: 4 },
       { id: 'rhythm', span: 4 },
       { id: 'review', span: 4 }
     ]
@@ -209,12 +211,10 @@ export const ROLE_PROFILES = Object.freeze({
       { id: 'date-diff', label: '排期工作日推算', group: 'general' }
     ],
     blocksLayout: [
-      { id: 'role-hub', span: 12 },
+      ...DAILY_BLOCKS,
       { id: 'matrix', span: 8 },
       { id: 'notes', span: 4 },
-      { id: 'links', span: 6 },
-      { id: 'tasks', span: 6 },
-      { id: 'reminders', span: 4 },
+      { id: 'links', span: 4 },
       { id: 'rhythm', span: 4 },
       { id: 'review', span: 4 }
     ]
@@ -242,12 +242,10 @@ export const ROLE_PROFILES = Object.freeze({
       { id: 'date-diff', label: '考试倒计时天数', group: 'general' }
     ],
     blocksLayout: [
-      { id: 'role-hub', span: 12 },
-      { id: 'tasks', span: 6 },
-      { id: 'rhythm', span: 6 },
+      ...DAILY_BLOCKS,
       { id: 'notes', span: 6 },
       { id: 'links', span: 6 },
-      { id: 'reminders', span: 6 },
+      { id: 'rhythm', span: 6 },
       { id: 'review', span: 6 }
     ]
   }),
@@ -274,12 +272,10 @@ export const ROLE_PROFILES = Object.freeze({
       { id: 'unit-conv', label: '汇率与常用单位换算', group: 'general' }
     ],
     blocksLayout: [
-      { id: 'role-hub', span: 12 },
+      ...DAILY_BLOCKS,
       { id: 'charts', span: 8 },
       { id: 'ledger', span: 4 },
-      { id: 'tasks', span: 6 },
       { id: 'links', span: 6 },
-      { id: 'reminders', span: 6 },
       { id: 'review', span: 6 }
     ]
   })

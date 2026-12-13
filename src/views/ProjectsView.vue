@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
+import { useEntityFocus } from '../composables/useEntityFocus.js';
 import EmptyState from '../components/EmptyState.vue';
 
 const wb = useWorkbench();
@@ -22,7 +23,6 @@ const activeMode = ref('all');
 const createOpen = ref(false);
 const formError = ref('');
 const newMilestoneDrafts = reactive({});
-const highlightedId = ref(null);
 const editingProjectId = ref(null);
 const editProjectForm = reactive({
   mode: 'milestone',
@@ -167,22 +167,11 @@ function saveEditMilestone() {
   }
 }
 
-async function applyFocusedProject(target) {
-  if (!target || target.kind !== 'project' || !target.id) return;
-  if (Date.now() - Number(target.ts || 0) > 10_000) return;
-  activeMode.value = 'all';
-  highlightedId.value = target.id;
-  await nextTick();
-  const el = document.getElementById(`project-card-${target.id}`);
-  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-}
-
-watch(() => wb.focusEntity.value, target => {
-  applyFocusedProject(target);
-});
-
-onMounted(() => {
-  applyFocusedProject(wb.focusEntity.value);
+const { listRef, highlightedId } = useEntityFocus(wb, 'project', {
+  records: () => wb.projectsList.value,
+  reveal(project) {
+    if (activeMode.value !== project.mode) activeMode.value = 'all';
+  }
 });
 </script>
 
@@ -306,11 +295,13 @@ onMounted(() => {
         action-label="生成示例项目"
         @action="wb.seedRoleSampleProjects()"
       />
-      <div v-else class="project-grid">
+      <div v-else ref="listRef" class="project-grid">
         <article
           v-for="proj in filteredProjects"
           :id="`project-card-${proj.id}`"
           :key="proj.id"
+          :data-entity-id="proj.id"
+          tabindex="-1"
           class="project-card"
           :class="{ 'is-highlighted': highlightedId === proj.id }"
         >
@@ -538,6 +529,12 @@ onMounted(() => {
 @media (max-width: 820px) {
   .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat-cell:nth-child(3) { padding-left: 0; border-left: 0; }
-  .project-grid { grid-template-columns: 1fr; }
+  .project-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 540px) {
+  .proj-head, .ms-row { flex-direction: column; align-items: stretch; }
+  .proj-head-actions, .progress-head, .ms-actions { flex-wrap: wrap; }
+  .project-card, .stat-cell strong { overflow-wrap: anywhere; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

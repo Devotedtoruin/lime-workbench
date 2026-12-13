@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
 
@@ -30,11 +30,20 @@ const allLifeItems = [
   { page: 'weather', label: '天气', icon: 'cloud-sun' }
 ];
 
-const visibleSet = computed(() => new Set(wb.visibleNavPages.value));
-const navItems = computed(() => allNavItems.filter(item => visibleSet.value.has(item.page)));
-const toolsItems = computed(() => allToolsItems.filter(item => visibleSet.value.has(item.page)));
-const lifeItems = computed(() => allLifeItems.filter(item => visibleSet.value.has(item.page)));
+const groups = [
+  { label: '工作', items: allNavItems },
+  { label: '知识与工具', items: allToolsItems },
+  { label: '生活', items: allLifeItems },
+  { label: '个人', items: [{ page: 'me', label: '设置', icon: 'settings' }] }
+];
+const visibleGroups = computed(() => {
+  // Search and deep links can lead outside the role's usual pages.
+  const visible = new Set([...wb.visibleNavPages.value, wb.currentPage.value]);
+  return groups.map(({ label, items }) => ({ label, items: items.filter(item => visible.has(item.page)) }))
+    .filter(group => group.items.length);
+});
 const isFocusedRole = computed(() => wb.currentRole.value.navPages.length < 14);
+const moduleToggleLabel = computed(() => wb.extState.showAllModules ? '仅显示常用模块' : '显示全部模块');
 
 const drawerOpen = computed(() => wb.mobileDrawerOpen.value);
 function navigate(page) {
@@ -43,17 +52,42 @@ function navigate(page) {
 }
 
 const mobile = ref(false);
-let viewport;
+const nav = ref(null);
+// App manages dialog focus and its return target. Scroll only the rail, not the page.
+function revealItem(item) {
+  const pane = nav.value;
+  if (!item || !pane || (mobile.value && !drawerOpen.value)) return;
+  const bounds = pane.getBoundingClientRect();
+  const rect = item.getBoundingClientRect();
+  if (rect.top < bounds.top) pane.scrollTop += rect.top - bounds.top - 4;
+  else if (rect.bottom > bounds.bottom) pane.scrollTop += rect.bottom - bounds.bottom + 4;
+}
+function revealCurrent() {
+  revealItem(nav.value?.querySelector('[aria-current="page"]'));
+}
+watch([drawerOpen, mobile, visibleGroups], revealCurrent, { flush: 'post' });
+
+const systemDark = ref(false);
+const dark = computed(() => wb.appearance.theme === 'dark' || (wb.appearance.theme === 'system' && systemDark.value));
+let viewport, scheme;
+function syncScheme() { systemDark.value = scheme.matches; }
 function syncViewport() {
   mobile.value = viewport.matches;
   if (!mobile.value) wb.mobileDrawerOpen.value = false;
 }
 onMounted(() => {
   viewport = window.matchMedia('(max-width: 860px)');
+  scheme = window.matchMedia('(prefers-color-scheme: dark)');
   syncViewport();
+  syncScheme();
+  revealCurrent();
   viewport.addEventListener('change', syncViewport);
+  scheme.addEventListener('change', syncScheme);
 });
-onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
+onBeforeUnmount(() => {
+  viewport?.removeEventListener('change', syncViewport);
+  scheme?.removeEventListener('change', syncScheme);
+});
 </script>
 
 <template>
@@ -84,76 +118,37 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
       </span>
     </a>
 
-    <nav class="rail-nav">
-      <p v-if="navItems.length" class="rail-group">工作</p>
-      <button
-        v-for="item in navItems"
-        :key="item.page"
-        type="button"
-        class="rail-item"
-        :class="{ 'is-active': wb.currentPage.value === item.page }"
-        :aria-current="wb.currentPage.value === item.page ? 'page' : undefined"
-        :title="wb.railCollapsed.value ? item.label : undefined"
-        @click="navigate(item.page)"
-      >
-        <img :src="asset(`assets/icons/${item.icon}.svg`)" alt="" />
-        <span class="rail-label">{{ item.label }}</span>
-        <span
-          v-if="item.page === 'todo' && openTodoCount > 0"
-          class="rail-count"
-        >{{ openTodoCount }}</span>
-      </button>
-
-      <p v-if="toolsItems.length" class="rail-group">知识与工具</p>
-      <button
-        v-for="item in toolsItems"
-        :key="item.page"
-        type="button"
-        class="rail-item"
-        :class="{ 'is-active': wb.currentPage.value === item.page }"
-        :aria-current="wb.currentPage.value === item.page ? 'page' : undefined"
-        :title="wb.railCollapsed.value ? item.label : undefined"
-        @click="navigate(item.page)"
-      >
-        <img :src="asset(`assets/icons/${item.icon}.svg`)" alt="" />
-        <span class="rail-label">{{ item.label }}</span>
-      </button>
-
-      <p v-if="lifeItems.length" class="rail-group">生活</p>
-      <button
-        v-for="item in lifeItems"
-        :key="item.page"
-        type="button"
-        class="rail-item"
-        :class="{ 'is-active': wb.currentPage.value === item.page }"
-        :aria-current="wb.currentPage.value === item.page ? 'page' : undefined"
-        :title="wb.railCollapsed.value ? item.label : undefined"
-        @click="navigate(item.page)"
-      >
-        <img :src="asset(`assets/icons/${item.icon}.svg`)" alt="" />
-        <span class="rail-label">{{ item.label }}</span>
-      </button>
-
-      <p class="rail-group">个人</p>
-      <button
-        type="button"
-        class="rail-item"
-        :class="{ 'is-active': wb.currentPage.value === 'me' }"
-        :aria-current="wb.currentPage.value === 'me' ? 'page' : undefined"
-        :title="wb.railCollapsed.value ? '设置与美化' : undefined"
-        @click="navigate('me')"
-      >
-        <img :src="asset('assets/icons/settings.svg')" alt="" />
-        <span class="rail-label">设置</span>
-      </button>
+    <nav ref="nav" class="rail-nav" aria-label="工作台页面" @focusin="revealItem($event.target)">
+      <template v-for="group in visibleGroups" :key="group.label">
+        <p class="rail-group">{{ group.label }}</p>
+        <button
+          v-for="item in group.items"
+          :key="item.page"
+          type="button"
+          class="rail-item"
+          :class="{ 'is-active': wb.currentPage.value === item.page }"
+          :aria-current="wb.currentPage.value === item.page ? 'page' : undefined"
+          :aria-label="item.page === 'todo' && openTodoCount ? `任务，${openTodoCount} 条待办` : item.label"
+          :title="wb.railCollapsed.value ? item.label : undefined"
+          @click="navigate(item.page)"
+        >
+          <img :src="asset(`assets/icons/${item.icon}.svg`)" alt="" />
+          <span class="rail-label">{{ item.label }}</span>
+          <span v-if="item.page === 'todo' && openTodoCount" class="rail-count">{{ openTodoCount }}</span>
+        </button>
+      </template>
 
       <button
-        v-if="isFocusedRole && (drawerOpen || !wb.railCollapsed.value)"
+        v-if="isFocusedRole"
         type="button"
         class="rail-mode-toggle"
+        :aria-label="moduleToggleLabel"
+        :title="moduleToggleLabel"
+        :aria-expanded="wb.extState.showAllModules"
         @click="wb.toggleShowAllModules()"
       >
-        <span>{{ wb.extState.showAllModules ? '仅看角色常用模块' : '显示全部模块 (14)' }}</span>
+        <img :src="asset('assets/icons/sliders-horizontal.svg')" alt="" />
+        <span class="rail-label">{{ moduleToggleLabel }}</span>
       </button>
     </nav>
 
@@ -166,7 +161,7 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
         </span>
         <span class="rail-user-copy">
           <strong>{{ wb.state.settings.displayName?.trim() || '设置形象' }}</strong>
-          <small>{{ wb.currentRole.value.name }} · 点此切换</small>
+          <small>{{ wb.currentRole.value.name }}</small>
         </span>
       </button>
 
@@ -174,17 +169,17 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
         <button
           class="btn-icon rail-tool"
           type="button"
-          :aria-label="wb.appearance.theme === 'dark' ? '切换到浅色外观' : '切换到深色外观'"
-          :title="wb.appearance.theme === 'dark' ? '浅色外观' : '深色外观'"
+          :aria-label="dark ? '切换到浅色外观' : '切换到深色外观'"
+          :title="dark ? '浅色外观' : '深色外观'"
           @click="wb.toggleDarkTheme()"
         >
-          <img :src="asset(`assets/icons/${wb.appearance.theme === 'dark' ? 'sun-medium' : 'moon'}.svg`)" alt="" />
+          <img :src="asset(`assets/icons/${dark ? 'sun-medium' : 'moon'}.svg`)" alt="" />
         </button>
         <button
           class="btn-icon rail-tool collapse-btn"
           type="button"
           :aria-label="wb.railCollapsed.value ? '展开侧边栏' : '收起侧边栏'"
-          :aria-pressed="wb.railCollapsed.value"
+          :aria-expanded="!wb.railCollapsed.value"
           :title="wb.railCollapsed.value ? '展开侧边栏' : '收起侧边栏'"
           @click="wb.toggleRailCollapsed()"
         >
@@ -220,7 +215,7 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
   overflow-x: hidden;
   overflow-y: auto;
   box-shadow: var(--shadow-sm), inset 0 1px 0 var(--glass-rim);
-  transition: width var(--motion-slow) var(--ease-spring), transform var(--motion-slow) var(--ease-spring);
+  transition: width var(--motion-slow) var(--ease-spring);
 }
 .rail.is-collapsed { width: var(--sidebar-w-collapsed); }
 
@@ -244,12 +239,12 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   color: var(--brand-deep);
 }
-.rail-brand-copy small { font-size: var(--text-meta); color: var(--muted); letter-spacing: .02em; white-space: nowrap; }
+.rail-brand-copy small, .rail-user-copy small { font-size: var(--text-meta); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* 导航 */
 .rail-nav {
   flex: 1 1 auto;
-  min-height: 180px;
+  min-height: 48px;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
@@ -274,6 +269,7 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
 }
 .rail-item img { width: 18px; height: 18px; flex: 0 0 18px; opacity: .66; transition: transform var(--motion-fast), opacity var(--motion-fast); }
 .rail-item:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
+.rail-item:focus-visible, .rail-mode-toggle:focus-visible { outline-offset: -3px; }
 .rail-item:hover img { opacity: .9; transform: scale(1.06); }
 .rail-item.is-active {
   background: var(--brand-pale);
@@ -293,19 +289,21 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
   color: var(--muted); font-size: var(--text-2xs); font-weight: 650; font-variant-numeric: tabular-nums;
 }
 .rail-mode-toggle {
-  margin: 8px 6px 2px;
-  min-height: 32px;
+  display: flex; align-items: center; justify-content: center; gap: var(--s3);
+  margin: var(--s2) 0 2px;
+  min-height: 36px;
   padding: 0 10px;
   border: 1px dashed var(--line-strong);
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--muted);
-  font-size: var(--text-2xs);
+  font-size: var(--text-sm);
   font-weight: 600;
   text-align: left;
   flex-shrink: 0;
   transition: border-color var(--motion-fast), color var(--motion-fast), background-color var(--motion-fast);
 }
+.rail-mode-toggle img { width: 18px; height: 18px; opacity: .7; }
 .rail-mode-toggle:hover {
   border-color: var(--brand);
   color: var(--brand-deep);
@@ -340,7 +338,6 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
 .rail-avatar-placeholder { width: 19px !important; height: 19px !important; object-fit: contain; opacity: .55; }
 .rail-user-copy { display: flex; flex-direction: column; min-width: 0; }
 .rail-user-copy strong { font-size: var(--text-body); font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rail-user-copy small { font-size: var(--text-meta); color: var(--muted); white-space: nowrap; }
 .rail-tools { display: flex; align-items: center; gap: 1px; }
 .rail-tool { width: 34px; height: 34px; flex: 0 0 34px; border-radius: 9px; }
 .rail-tool img { width: 17px; height: 17px; }
@@ -361,26 +358,27 @@ onBeforeUnmount(() => viewport?.removeEventListener('change', syncViewport));
 
 /* ---------- 移动端 off-canvas 抽屉 ---------- */
 @media (max-width: 860px) {
-  .rail {
+  .rail, .rail.is-collapsed {
     inset: 0 auto 0 0;
     height: 100%;
     border-radius: 0 calc(var(--radius-card) + 6px) calc(var(--radius-card) + 6px) 0;
     transform: translateX(calc(-100% - 24px));
-    width: min(300px, 84vw);
-    padding-top: calc(16px + env(safe-area-inset-top));
-    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(calc(304px + env(safe-area-inset-left)), 90vw);
+    padding-top: calc(var(--s3) + env(safe-area-inset-top));
+    padding-left: calc(var(--s3) + env(safe-area-inset-left));
+    padding-bottom: calc(var(--s3) + env(safe-area-inset-bottom));
     overscroll-behavior: contain;
     visibility: hidden; pointer-events: none;
-    transition: transform var(--motion-slow) var(--ease-spring), visibility 0s var(--motion-slow);
+    /* A breakpoint change isn't a drawer dismissal. Hide with the backdrop. */
+    transition: none;
   }
-  .rail.is-mobile-open {
+  .rail.is-mobile-open, .rail.is-collapsed.is-mobile-open {
     transform: none; visibility: visible; pointer-events: auto;
-    transition-delay: 0s;
+    transition: transform var(--motion-slow) var(--ease-spring);
   }
-  .rail-item { min-height: 44px; padding: 0 12px; }
+  .rail-item, .rail-mode-toggle { min-height: 44px; padding: 0 12px; }
   .rail-user { min-height: 44px; }
   .rail-tool { width: 44px; height: 44px; flex: 0 0 44px; }
-  .rail.is-collapsed { width: min(300px, 84vw); }
   .rail.is-collapsed .rail-brand { justify-content: flex-start; padding: 2px 8px 14px; }
   .rail.is-collapsed .rail-brand-copy { display: flex; }
   .rail.is-collapsed .rail-label, .rail.is-collapsed .rail-group { display: block; }

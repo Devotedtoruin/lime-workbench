@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,8 @@ const viewMarkers = {
 assert.deepEqual(Object.keys(viewMarkers).sort(), [...ALL_NAV_PAGES].sort(), 'Missing smoke view markers');
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+const shots = process.env.LIME_SMOKE_SHOTS === '1' ? mkdtempSync(join(tmpdir(), 'lime-smoke-shots-')) : null;
+if (shots) console.log('Screenshots:', shots);
 const scope = '/lime-workbench/';
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
@@ -91,12 +93,19 @@ async function connect(profile) {
   return { ws, errors, send };
 }
 
-function seed(count) {
+function seed(count, includeHistory = false) {
   const state = defaultState(), date = todayKey();
   state.soundOn = false;
   for (let i = 1; i <= count; i++) {
     state.todos.push({ id: i, date, text: `任务 ${i} ${'核实变高行排列与换行'.repeat(i % 5)}` });
     state.ledger.push({ id: i, date, note: `账目 ${i}`, cat: '交通', type: 'expense', amount: i });
+  }
+  if (includeHistory) {
+    const previous = new Date();
+    previous.setDate(0);
+    const date = todayKey(previous);
+    state.todos.push({ id: count + 1, date, text: '跨月核对任务' });
+    state.ledger.push({ id: count + 1, date, note: '跨月核对流水', cat: '交通', type: 'expense', amount: 42 });
   }
   return JSON.stringify(parseBackup(JSON.stringify(state)));
 }
@@ -112,7 +121,48 @@ async function smoke({ send, errors }, base) {
   const key = async (key, modifiers = 0) => {
     for (const type of ['rawKeyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key, modifiers });
   };
-  const size = width => send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: width < 860 });
+  const size = width => send('Emulation.setDeviceMetricsOverride', {
+    width, height: width === 320 ? 640 : width === 390 ? 844 : 900, deviceScaleFactor: 1, mobile: width < 860
+  });
+  const frame = () => evaluate('new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+  const fill = (selector, value) => evaluate(`(()=>{const field=document.querySelector(${JSON.stringify(selector)});
+    field.value=${JSON.stringify(value)};field.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  const onScreen = selector => `(()=>{const el=document.querySelector(${JSON.stringify(selector)});
+    if (!el) return false;const r=el.getBoundingClientRect();
+    return r.width>0 && r.top>=0 && r.bottom<=innerHeight && el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})()`;
+  async function fits(page) {
+    await frame();
+    const [width, content] = await evaluate('[innerWidth, document.documentElement.scrollWidth]');
+    assert.ok(content <= width, `${page} at ${width}px overflows to ${content}px`);
+  }
+  async function capture(name) {
+    if (!shots) return;
+    await evaluate(`(async()=>{
+      await document.fonts.ready;
+      if (document.visibilityState !== 'visible' || document.fonts.status !== 'loaded') throw Error('Page not visible or fonts loading');
+      await Promise.all([...document.images].filter(i=>i.getClientRects().length && i.getBoundingClientRect().top<innerHeight).map(i=>i.decode()));
+    })()`);
+    await frame();
+    const { data } = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    writeFileSync(join(shots, `${name}.png`), Buffer.from(data, 'base64'), { flag: 'wx' });
+  }
+  async function checkHome(width) {
+    await size(width);
+    await fits('home');
+    if (width <= 860) {
+      const left = await evaluate(`document.querySelector('.home').getBoundingClientRect().left`);
+      assert.equal(left, 16, `Desktop rail still reserves ${left - 16}px on a ${width}px viewport`);
+      assert.equal(await evaluate(`getComputedStyle(document.querySelector('.rail')).visibility`), 'hidden',
+        'Closed drawer overlaps content when switching to mobile');
+    }
+    assert.equal(await evaluate(`!!document.querySelector('.role-switcher')`), false, 'unexpected role prompt');
+    for (const selector of ['.omnibox-input', '.block-tasks .panel-title', '.block-tasks .empty, .block-tasks .agenda-row']) {
+      await wait(onScreen(selector));
+    }
+    await evaluate(`Promise.all(document.querySelector('.home').getAnimations().map(a => a.finished.catch(() => {}))).then(()=>true)`);
+    const position = await evaluate(`Math.round(document.querySelector('.block-tasks .panel-title').getBoundingClientRect().top)`);
+    console.log(`Home ${width}px: quick entry + daily tasks visible, title y=${position}px`);
+  }
   const offlinePages = new Set();
   const navigate = async page => {
     const url = base + '?page=' + page;
@@ -158,12 +208,24 @@ async function smoke({ send, errors }, base) {
   await send('Network.setCacheDisabled', { cacheDisabled: true });
   await size(1440);
   await navigate('home');
+  for (const width of [1440, 320, 390]) {
+    await checkHome(width);
+    await capture(`today-${width}`);
+  }
+  await click('.home .role-trigger-btn');
+  await wait('!!document.querySelector(".role-switcher")');
   assert.equal(await evaluate(`document.querySelectorAll('.role-switcher button[aria-pressed]').length`), ROLE_IDS.length);
-  // Apply the default frame without importing links into the disposable task/ledger fixture.
+  // Change the role explicitly, without importing websites into the task/ledger fixture.
+  await click('.role-switcher button[aria-pressed=false]');
   const role = await evaluate(`document.querySelector('.role-switcher button[aria-pressed=true] strong').textContent.trim()`);
-  if (await evaluate(`document.querySelector('.role-seed-check input').checked`)) await click('.role-seed-check input');
+  assert.equal(await evaluate(`document.querySelector('.role-seed-check input').checked`), false);
+  await evaluate(`document.querySelector('.role-hub-card button').scrollIntoView({block:'center',behavior:'instant'})`);
+  await click('.role-hub-card button');
+  await wait('document.activeElement.matches(".role-switcher button[aria-pressed=true]")');
+  await wait(onScreen('.role-switcher-actions .btn-primary'));
   await click('.role-switcher-actions .btn-primary');
   await wait('!document.querySelector(".role-switcher")');
+  await size(1440);
   await until(() => evaluate('!!navigator.serviceWorker.controller'), 'service worker activation', 15000);
   const cached = await evaluate(`(async()=>{
     const keys = await caches.keys();
@@ -174,7 +236,7 @@ async function smoke({ send, errors }, base) {
   required.push(scope + 'index.html', scope + 'assets/brand.svg', scope + 'assets/icons/timer.svg', scope + 'assets/img/sun.png');
   assert.deepEqual(required.filter(path => !cached.includes(path)), [], 'Missing precached resources');
   assert.equal(await evaluate('performance.getEntriesByType("resource").some(r=>r.name.includes("TodoView-"))'), false);
-  const setData = n => evaluate(`localStorage.setItem('${STORAGE_KEY}',${JSON.stringify(seed(n))})`);
+  const setData = (n, history = false) => evaluate(`localStorage.setItem('${STORAGE_KEY}',${JSON.stringify(seed(n, history))})`);
   await setData(81);
   await send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
   server.close();
@@ -230,12 +292,133 @@ async function smoke({ send, errors }, base) {
   await wait('document.querySelectorAll(".task-list > li").length === 80');
   console.log('Mobile: both drawer triggers, Tab wrap, 80/81/240-row lists OK');
   for (const page of ALL_NAV_PAGES) {
-    if (!offlinePages.has(page)) await navigate(page);
+    await size(390);
+    await navigate(page);
     if (page === 'home') {
       assert.equal(await evaluate(`document.querySelector('.role-trigger-btn span').textContent.trim()`), role);
-      assert.equal(await evaluate(`!!document.querySelector('.role-switcher')`), false, 'role prompt returned after reload');
+      await checkHome(390);
+      await capture('filled-390');
+    }
+    for (const width of [320, 1024, 1440, 390]) {
+      await size(width);
+      await fits(page);
+      if (page === 'toolbox') {
+        const count = await evaluate(`document.querySelectorAll('.group-tab').length`);
+        assert.ok(count >= 5);
+        for (let i = 0; i < count; i++) {
+          await evaluate(`document.querySelectorAll('.group-tab')[${i}].click()`);
+          await fits(`toolbox group ${i}`);
+        }
+      }
+    }
+    if (page === 'me') {
+      for (const id of ['role', 'identity', 'goals', 'ai', 'data', 'appearance']) {
+        await click(`.settings-nav [aria-controls="settings-${id}"]`);
+        await wait(`document.querySelector('#settings-${id}').getClientRects().length &&
+          [...document.querySelectorAll('section[id^=settings-]')].filter(s=>s.getClientRects().length).length===1`);
+        await fits(`settings ${id}`);
+      }
+      await evaluate(`Array.from(document.querySelectorAll('.theme-btn')).find(b=>b.textContent.trim()==='深色').click()`);
+      await wait(`document.documentElement.dataset.theme==='dark'`);
     }
   }
+  console.log('14 views, toolbox groups at 320/390/1024/1440px; settings sections and dark theme OK');
+
+  await setData(0);
+  await navigate('notes');
+  await click('.notes-page .head-actions button');
+  await wait(`document.activeElement.matches('.title-input') && ${onScreen('.title-input')}`);
+  await fill('.title-input', '验收草稿');
+  await fill('.md-textarea', '正文未丢失');
+  await fill('.list-search input', '无匹配');
+  await click('.mobile-tab:first-child');
+  await wait(`!!document.querySelector('.home .role-trigger-btn')`);
+  const disk = () => evaluate(`JSON.parse(localStorage.getItem('${STORAGE_KEY}'))`);
+  assert.equal((await disk()).notes[0].body, '正文未丢失');
+  const historySize = await evaluate('history.length');
+  await click('.mobile-tab[aria-current=page]');
+  assert.equal(await evaluate('history.length'), historySize);
+  await click('.menu-btn');
+  await wait('!!document.querySelector(".rail.is-mobile-open")');
+  await evaluate('history.back()');
+  await wait(`!!document.querySelector('.notes-page') && !document.querySelector('.rail.is-mobile-open')`);
+  assert.equal(await evaluate(`document.querySelector('.title-input').value`), '验收草稿');
+
+  async function command(text) {
+    await click('.command-trigger');
+    await wait(`document.activeElement.matches('.command-row input')`);
+    await fill('.command-row input', text);
+  }
+  await command('午饭28元；喝水6000ml');
+  await key('Enter');
+  await key('Enter');
+  await wait(`document.querySelector('.command-row input')?.value==='喝水6000ml'`);
+  await fill('.command-row input', '喝水600ml');
+  await key('Enter');
+  await wait(`!document.querySelector('.command-overlay')`);
+  const saved = await disk();
+  assert.deepEqual(saved.ledger.map(row => row.amount), [28]);
+  assert.deepEqual(Object.values(saved.water).flat().map(row => row.ml), [600]);
+  console.log('Mobile: draft focus, save on exit, Back and retry without duplicate writes OK');
+
+  const water = '[aria-label="饮水量（毫升）"]';
+  for (const expected of ['250', '310']) {
+    await command('喝水');
+    await key('Enter');
+    await wait(`document.activeElement.matches('${water}') && ${onScreen(water)}`);
+    assert.equal(await evaluate('document.activeElement.value'), expected);
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', windowsVirtualKeyCode: 13, autoRepeat: true });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', windowsVirtualKeyCode: 13 });
+    await frame();
+    assert.deepEqual((await disk()).water, saved.water);
+    await fill(water, '310');
+  }
+  await setData(0);
+  await navigate('home');
+  await fill('.omnibox-input', '午饭28元；喝水300ml');
+  await click('.omnibox-help-btn');
+  await key('Enter');
+  assert.equal((await disk()).ledger.length, 0);
+  await click('.omnibox-help-btn');
+  await fill('.omnibox-input', '待办 写周报');
+  await click('.omnibox-submit');
+  await wait(`!!document.querySelector('.q-check')`);
+  assert.equal((await disk()).todos[0].text, '写周报');
+  await click('.q-head-actions button');
+  await fill('.q-quick-input', '象限草稿');
+  await click('.q-check');
+  await wait(`document.querySelector('.block-tasks .empty') && document.querySelector('.q-quick-input')?.value === '象限草稿'`);
+  await click('.block-links [aria-label="新建链接"]');
+  await fill('[aria-label="链接名称"]', '未保存链接');
+  await click('.home > .blocks-toolbar button');
+  const toggleLinks = () => evaluate(`[...document.querySelectorAll('.customizer-chips button')].find(b=>b.textContent.includes('常用链接')).click()`);
+  await toggleLinks();
+  await wait(`!document.querySelector('.block-links')`);
+  await toggleLinks();
+  await wait(`document.querySelector('[aria-label="链接名称"]')?.value === '未保存链接'`);
+  await fill('.omnibox-input', '午餐32元');
+  await click('.omnibox-ai-btn');
+  await wait(`!!document.querySelector('.ai-tray-title button')`);
+  await click('.ai-tray-title button');
+  await wait(`document.querySelector('#settings-ai')?.getClientRects().length && document.activeElement.matches('#settings-ai h2')`);
+  assert.equal((await disk()).ledger.length, 0);
+  console.log('Prefill focus, held Enter, hidden commands, matrix/link drafts, direct AI settings OK');
+
+  await setData(240, true);
+  await navigate('home');
+  for (const [query, row] of [['跨月核对任务', '.task-list > li.is-focused'], ['跨月核对流水', '.ledger-list > li.is-highlighted']]) {
+    await command(query);
+    await wait(`!!document.querySelector('.result-row')`);
+    await click('.result-row');
+    await wait(onScreen(`${row}[data-entity-id="241"]`));
+    await evaluate('history.back()');
+    await wait(`!!document.querySelector('.home .role-trigger-btn')`);
+  }
+  await evaluate(`localStorage.setItem('lime-blocks-layout-v2',JSON.stringify([{id:'links',span:12},{id:'tasks',span:6}]))`);
+  await navigate('home');
+  await wait(`!!document.querySelector('.blocks > .block-links.span-12:first-child + .block-tasks.span-6')`);
+  assert.equal(await evaluate(`document.documentElement.dataset.theme`), 'dark');
+  console.log('Off-screen task, prior-month ledger, earlier customized layout and theme reload OK');
   assert.deepEqual(offlinePages, new Set(ALL_NAV_PAGES));
   assert.deepEqual(errors, []);
   console.log(`All ${offlinePages.size} pages accessible offline; role retained; no uncaught page exceptions`);

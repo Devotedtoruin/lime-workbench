@@ -1,7 +1,9 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench, SPORTS } from '../composables/useWorkbench.js';
+import { useEntityFocus } from '../composables/useEntityFocus.js';
+import { useEntityPrefill, preventRepeatedSubmit } from '../composables/useEntityPrefill.js';
 
 const wb = useWorkbench();
 
@@ -9,12 +11,16 @@ const form = reactive({ type: 'run', minutes: '', distance: '' });
 const sportError = ref('');
 const sportErrorField = ref('');
 
-onMounted(() => {
-  const prefill = wb.consumePrefill('sport');
-  if (prefill) {
-    if (prefill.type) form.type = prefill.type;
-    if (prefill.minutes) form.minutes = String(prefill.minutes);
-    if (prefill.distance) form.distance = String(prefill.distance);
+let suggestedDistance = '';
+const minutesField = useEntityPrefill(wb, 'sport', prefill => {
+  sportError.value = '';
+  sportErrorField.value = '';
+  if (prefill.type) form.type = prefill.type;
+  if (prefill.minutes != null) form.minutes = String(prefill.minutes);
+  // Drop an earlier suggestion, but keep a distance the user entered by hand.
+  if (prefill.distance != null || form.distance === suggestedDistance) {
+    suggestedDistance = String(prefill.distance ?? '');
+    form.distance = suggestedDistance;
   }
 });
 
@@ -42,6 +48,13 @@ const weekTotal = computed(() => ({
 const recent = computed(() =>
   [...wb.state.sport].sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id).slice(0, 30)
 );
+const { listRef, highlightedId } = useEntityFocus(wb, 'sport', { records: () => wb.state.sport });
+// Include a hit outside the 30-record window without expanding thousands of rows.
+const visibleRecords = computed(() => {
+  if (highlightedId.value == null) return recent.value;
+  const hit = wb.state.sport.find(r => r.id === highlightedId.value);
+  return hit && !recent.value.includes(hit) ? [...recent.value, hit] : recent.value;
+});
 
 function save() {
   sportError.value = '';
@@ -104,7 +117,8 @@ function sportOf(type) { return SPORTS.find(s => s.id === type) || SPORTS[0]; }
           <label class="field">
             <span>时长</span>
             <span class="unit-wrap" :class="{ 'is-invalid': sportErrorField === 'minutes' }">
-              <input v-model="form.minutes" type="number" min="1" max="1440" step="0.5" inputmode="decimal" placeholder="30" @input="sportError = ''; sportErrorField = ''" />
+              <input ref="minutesField" v-model="form.minutes" type="number" min="1" max="1440" step="0.5" inputmode="decimal" placeholder="30"
+                @keydown.enter="preventRepeatedSubmit" @input="sportError = ''; sportErrorField = ''" />
               <i>分钟</i>
             </span>
           </label>
@@ -140,15 +154,16 @@ function sportOf(type) { return SPORTS.find(s => s.id === type) || SPORTS[0]; }
       </section>
     </div>
 
-    <section class="recent-block">
-      <h2 class="section-title">最近运动</h2>
+    <section ref="listRef" class="recent-block">
+      <h2 class="section-title">最近运动{{ visibleRecords.length > recent.length ? '与搜索记录' : '' }}</h2>
       <div v-if="!recent.length" class="empty">
         <span class="empty-art" aria-hidden="true"><img :src="asset('assets/icons/run.svg')" alt="" /></span>
         <strong>暂无单次运动记录</strong>
         <p>在上方选择活动类型并填写时长，距离为可选项。</p>
       </div>
       <TransitionGroup v-else name="list-anim" tag="ul" class="sport-list">
-        <li v-for="r in recent" :key="r.id">
+        <li v-for="r in visibleRecords" :key="r.id" :data-entity-id="r.id" tabindex="-1"
+          :class="{ 'is-highlighted': highlightedId === r.id }">
           <span class="sport-ico"><img :src="asset(`assets/img/${sportOf(r.type).icon}.png`)" alt="" /></span>
           <div class="sport-copy">
             <strong>{{ sportOf(r.type).label }} · {{ r.minutes }} 分钟<template v-if="r.distance"> · {{ r.distance }} km</template></strong>
@@ -202,6 +217,7 @@ function sportOf(type) { return SPORTS.find(s => s.id === type) || SPORTS[0]; }
 .section-title { font-size: var(--text-md); font-weight: 700; margin: 4px 0 10px; }
 .sport-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; position: relative; }
 .sport-list li { display: flex; align-items: center; gap: 12px; padding: 11px 14px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); }
+.sport-list li.is-highlighted { background: var(--brand-pale); box-shadow: var(--ring); }
 .sport-ico { width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--line); }
 .sport-ico img { width: 22px; height: 22px; object-fit: contain; }
 .sport-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }

@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
+import { useEntityFocus } from '../composables/useEntityFocus.js';
+import { useEntityPrefill, preventRepeatedSubmit } from '../composables/useEntityPrefill.js';
 import { breakdownSubtasksWithAI } from '../lib/ai-assist.js';
 import { useAIRequest } from '../lib/ai-request.js';
 import PriorityMatrix from '../components/PriorityMatrix.vue';
@@ -17,8 +19,6 @@ const expandedTaskIds = reactive(new Set());
 const inlineSubtaskInputs = reactive({});
 const aiBreakingTaskId = ref(null);
 const aiRequest = useAIRequest(() => wb.replacementRevision.value);
-const focusedTaskId = ref(null);
-const virtualListRef = ref(null);
 
 const tabs = [
   { id: 'today', label: '今天' },
@@ -38,8 +38,18 @@ const counts = computed(() => {
   return c;
 });
 
+// Opening a hidden result widens this view, not the user's next visit.
+const revealAll = ref(false);
+const activeFilter = computed(() => revealAll.value ? 'all' : wb.todoFilter.value);
+watch([wb.todoFilter, () => wb.navigationRevision?.value], () => { revealAll.value = false; }, { flush: 'sync' });
+function selectFilter(filter) {
+  revealAll.value = false;
+  focusedTaskId.value = null;
+  wb.todoFilter.value = filter;
+}
+
 const rows = computed(() => {
-  const filter = wb.todoFilter.value;
+  const filter = activeFilter.value;
   const list = wb.state.todos.filter(task => {
     if (filter === 'all') return true;
     if (filter === 'done') return task.done;
@@ -58,6 +68,15 @@ const rows = computed(() => {
   });
 });
 
+const { listRef: virtualListRef, highlightedId: focusedTaskId } = useEntityFocus(wb, 'task', {
+  records: () => wb.state.todos,
+  rows,
+  reveal(task) {
+    viewMode.value = 'list';
+    if (!rows.value.includes(task)) revealAll.value = true;
+  }
+});
+
 const taskExtrasMap = computed(() => {
   const map = new Map();
   for (const task of rows.value) {
@@ -71,7 +90,7 @@ const taskExtrasMap = computed(() => {
 
 watch(rows, (list, previous) => {
   const id = focusedTaskId.value;
-  if (id == null) return;
+  if (id == null || wb.focusEntity?.value?.kind === 'task') return;
   const oldIndex = previous.findIndex(task => task.id === id);
   let index = list.findIndex(task => task.id === id);
   if (index < 0) {
@@ -82,7 +101,9 @@ watch(rows, (list, previous) => {
   if (index >= 0 && document.activeElement?.matches('.task-list > li.is-focused')) focusRow(index);
 });
 
-const quickInput = ref(null);
+const quickInput = useEntityPrefill(wb, 'todo', prefill => {
+  if (prefill.text) quickText.value = prefill.text;
+});
 
 function tomorrowKey() {
   const d = new Date(wb.nowDate.value);
@@ -92,7 +113,7 @@ function tomorrowKey() {
 
 function addQuick() {
   if (!quickText.value.trim()) return;
-  const filter = wb.todoFilter.value;
+  const filter = activeFilter.value;
   const opts = { bucket: filter === 'anytime' ? 'anytime' : 'today' };
   if (filter === 'upcoming') opts.date = tomorrowKey();
   const created = wb.addTodo(quickText.value, opts);
@@ -223,8 +244,6 @@ function onTaskListKeydown(event) {
 }
 
 onMounted(() => {
-  const prefill = wb.consumePrefill('todo');
-  if (prefill?.text) quickText.value = prefill.text;
   window.addEventListener('keydown', onTaskListKeydown);
 });
 onBeforeUnmount(() => {
@@ -256,6 +275,7 @@ onBeforeUnmount(() => {
       <input
         ref="quickInput"
         v-model="quickText"
+        @keydown.enter="preventRepeatedSubmit"
         maxlength="300"
         placeholder="快速录入待办，支持自动识别日期与时间（如：明天 15:00 项目周会）"
         aria-label="快速录入新任务"
@@ -284,9 +304,9 @@ onBeforeUnmount(() => {
             :key="tab.id"
             type="button"
             role="tab"
-            :aria-selected="wb.todoFilter.value === tab.id"
-            :class="{ 'is-active': wb.todoFilter.value === tab.id }"
-            @click="wb.todoFilter.value = tab.id"
+            :aria-selected="activeFilter === tab.id"
+            :class="{ 'is-active': activeFilter === tab.id }"
+            @click="selectFilter(tab.id)"
           >
             {{ tab.label }}
             <span v-if="tab.id !== 'all'" class="tab-count">{{ counts[tab.id] }}</span>
@@ -323,12 +343,12 @@ onBeforeUnmount(() => {
           <span class="empty-art" aria-hidden="true"><img :src="asset('assets/icons/list-checks.svg')" alt="" /></span>
           <strong>当前筛选下暂无任务记录</strong>
           <p>可通过上方快速输入框录入事项，或点击下方按钮配置完整排期与子步骤。</p>
-          <button v-if="wb.todoFilter.value !== 'done'" class="btn btn-soft btn-sm" type="button" @click="emit('new-task')">新建任务</button>
+          <button v-if="activeFilter !== 'done'" class="btn btn-soft btn-sm" type="button" @click="emit('new-task')">新建任务</button>
         </div>
 
         <VirtualList
           v-else
-          :key="wb.todoFilter.value"
+          :key="activeFilter"
           ref="virtualListRef"
           :items="rows"
           :item-height="66"
@@ -340,6 +360,7 @@ onBeforeUnmount(() => {
         >
           <template #default="{ item: task, index, rowClass }">
             <li
+              :data-entity-id="task.id"
               :data-vlist-index="index"
               :aria-posinset="index + 1"
               :aria-setsize="rows.length"
@@ -616,5 +637,8 @@ onBeforeUnmount(() => {
 @media (max-width: 640px) {
   .segmented button { padding: 0 9px; }
   .segmented .tab-count { display: none; }
+  .task-main-row { grid-template-columns: 24px minmax(0, 1fr); gap: 6px 10px; }
+  .task-actions { grid-column: 2; grid-row: 4; justify-content: flex-start; gap: 6px; }
+  .inline-subtask-input { min-width: 0; }
 }
 </style>

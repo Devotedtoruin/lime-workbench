@@ -4,10 +4,11 @@ import { asset } from '../lib/assets.js';
 import { useAIRequest } from '../lib/ai-request.js';
 import { useWorkbench, PAGE_LABELS } from '../composables/useWorkbench.js';
 import {
-  understand, askLLM, normalizeAction, isLLMReady, resolveAgentEndpoint, looksLikeAssistantRequest,
+  understand, askLLM, normalizeAction, isLLMReady, resolveAgentEndpoint,
   loadAgentSession, saveAgentSession, clearAgentSession, AGENT_SESSION_LIMIT
 } from '../../js/agent.js';
-import { parseCommandList, preview } from '../../js/command.js';
+import { preview } from '../../js/command.js';
+import { resolveQuickActions, runQuickActions } from '../../js/quick-actions.js';
 import { searchAll, KIND_LABELS } from '../../js/search.js';
 import { matchSlashHelp } from '../lib/syntax-help.js';
 
@@ -17,12 +18,12 @@ const wb = useWorkbench();
 
 const input = ref('');
 const inputEl = ref(null);
-// One sentence may carry several commands, so the parse result is a list; `intent` keeps the
-// single-command call sites readable.
+const bodyEl = ref(null);
 const intents = ref([]);
-const intent = computed(() => intents.value[0] || null);
 // Local shortcuts (bare "跑步" / "打开日历") only navigate or prefill; they never write a record.
 const shortcut = ref(null);
+const hasPreview = computed(() => Boolean(intents.value.length || shortcut.value));
+const retrying = ref(false);
 const session = ref(loadAgentSession() || newSession());
 const sessionCount = computed(() => session.value.messages.filter(message => message.role === 'user').length);
 const reply = ref('');
@@ -41,14 +42,14 @@ function resetSession() {
 watch(wb.replacementRevision, resetSession, { flush: 'sync' });
 watch(request.config, () => {
   session.value = newSession();
-  input.value = '';
+  clearInput();
   includeSummary.value = false;
 }, { flush: 'sync' });
 const suggestions = ['/help', '明天 15:00 提交周报', '午餐 32 元', '骑行 30 分钟', '开始专注 45 分钟', '便签：版本发布清单'];
 
 const llmReady = computed(() => isLLMReady(request.config.value));
 const slashHelp = computed(() => matchSlashHelp(input.value));
-const canSendAI = computed(() => props.open && needLLM.value && llmReady.value && !slashHelp.value);
+const canSendAI = computed(() => props.open && needLLM.value && llmReady.value && !slashHelp.value && !hasPreview.value);
 
 function applyExample(val) {
   input.value = val;
@@ -62,7 +63,7 @@ function describeShortcut(sc) {
   if (sc.kind !== 'prefill') return `前往「${page}」页面`;
   const payload = sc.payload || {};
   if (sc.page === 'sport') return `打开运动并预填${payload.distance ? ` ${payload.distance} 公里` : '运动项目'} · 仍需补全时长`;
-  if (sc.page === 'habits') return '打开健康打卡并预填一杯水';
+  if (sc.page === 'habits' && payload.field === 'water') return `前往「${page}」填写饮水量`;
   if (sc.page === 'todo') return `打开待办并预填「${payload.text}」`;
   return `打开${page}并预填表单`;
 }
@@ -74,15 +75,31 @@ const results = computed(() => {
     projects: wb.projectsList.value
   });
 });
-const activeIndex = ref(0);
+// Search results can change while typing (e.g. storage sync from another tab). Keep the
+// selected identity even when missing: Enter must not silently become a write or an AI send.
+const selectedId = ref(null);
 const showResults = computed(() => results.value.length > 0);
+const activeIndex = computed(() => results.value.findIndex(item => item.id === selectedId.value));
+const activeResult = computed(() => results.value[activeIndex.value]);
+const selectionLost = computed(() => selectedId.value !== null && !activeResult.value);
+const confirmLabel = computed(() => retrying.value ? '仅重试失败项' : shortcut.value ? '前往页面'
+  : intents.value.length > 1 ? '确认全部' : '确认执行');
+const enterHint = computed(() => selectionLost.value ? '' : activeResult.value ? '打开结果' : hasPreview.value ? confirmLabel.value
+  : canSendAI.value && !sending.value ? '发送给 AI' : '');
 
-watch(results, () => { activeIndex.value = 0; });
+watch(results, rows => {
+  if (!hasPreview.value && selectedId.value === null) selectedId.value = rows[0]?.id ?? null;
+}, { flush: 'sync' });
 
 function moveActive(delta) {
   if (!showResults.value) return;
-  const n = results.value.length;
-  activeIndex.value = (activeIndex.value + delta + n) % n;
+  const first = hasPreview.value ? -1 : 0;
+  const count = results.value.length - first;
+  const next = selectionLost.value
+    ? (delta > 0 ? 0 : results.value.length - 1)
+    : first + (activeIndex.value - first + delta + count) % count;
+  selectedId.value = results.value[next]?.id ?? null;
+  nextTick(() => bodyEl.value?.querySelector('.is-active')?.scrollIntoView({ block: 'nearest' }));
 }
 
 function openResult(item) {
@@ -91,7 +108,7 @@ function openResult(item) {
 }
 
 watch(() => props.open, async open => {
-  input.value = '';
+  clearInput();
   if (open) {
     request.sync();
     await nextTick();
@@ -99,45 +116,63 @@ watch(() => props.open, async open => {
   }
 }, { flush: 'sync' });
 
-watch(input, value => {
-  const text = value.trim();
+function clearPreview() {
+  selectedId.value = null;
   intents.value = [];
   shortcut.value = null;
   reply.value = '';
   needLLM.value = false;
+  retrying.value = false;
+}
+
+function clearInput() {
+  // A retry queue can have no editable source, e.g. model-generated actions.
+  if (!input.value) clearPreview();
+  else input.value = '';
+}
+
+watch(input, value => {
+  clearPreview();
+  if (bodyEl.value) bodyEl.value.scrollTop = 0;
+  const text = value.trim();
   // `/help` 由语法速查面板独占，不做命令解析也不进检索。
   if (!text || text.startsWith('/')) return;
-  if (looksLikeAssistantRequest(text)) { needLLM.value = true; return; }
-  const list = parseCommandList(text, wb.nowDate.value);
-  if (list.length) {
-    intents.value = list;
-    return;
-  }
+  const local = resolveQuickActions(text, wb.nowDate.value);
+  shortcut.value = local.shortcut;
+  intents.value = local.intents;
+  needLLM.value = local.needLLM;
+  if (hasPreview.value) return;
+  selectedId.value = results.value[0]?.id ?? null;
+  if (needLLM.value) return;
+  // Preserve local questions (brief, budget, etc.) and the optional AI fallback.
   const result = understand(text, wb.state, wb.nowDate.value);
-  if (result.intent) intents.value = [result.intent];
-  else if (result.shortcut) shortcut.value = result.shortcut;
-  else if (result.reply) reply.value = result.reply;
-  else if (result.needLLM) needLLM.value = true;
+  reply.value = result.reply || '';
+  needLLM.value = Boolean(result.needLLM);
 }, { flush: 'sync' });
 
 function close() {
-  input.value = '';
+  clearInput();
   emit('update:open', false);
 }
 
 function execute() {
-  if (!props.open || !input.value.trim() || slashHelp.value || !request.sync()) return;
+  if (!props.open || sending.value || !hasPreview.value || slashHelp.value || !request.sync()) return;
   if (shortcut.value) {
     if (wb.execShortcut(shortcut.value)) close();
     return;
   }
-  if (!intents.value.length) return;
-  let completed = 0;
-  for (const item of intents.value) {
-    if (wb.execIntent(item)) completed += 1;
-  }
-  if (completed === intents.value.length) close();
-  else reply.value = `已执行 ${completed}/${intents.value.length} 项；其余项目未写入，请检查预览。`;
+  const fromAI = needLLM.value;
+  const result = runQuickActions(intents.value, wb.execIntent, fromAI ? '' : input.value, wb.nowDate.value);
+  if (!result.failed.length) { close(); return; }
+  // Editing must not resurrect successful commands. The input watcher is synchronous:
+  // restore the exact failed queue *after* removing completed segments from the field.
+  if (result.completed) input.value = result.retryText ?? '';
+  shortcut.value = null;
+  intents.value = result.failed;
+  needLLM.value = fromAI;
+  retrying.value = true;
+  reply.value = result.message;
+  selectedId.value = null;
 }
 
 async function sendAI() {
@@ -172,12 +207,16 @@ const endpointOrigin = computed(() => {
 
 function onKeydown(event) {
   if (!props.open || event.isComposing || event.keyCode === 229 || slashHelp.value) return;
-  if (event.key === 'ArrowDown') { event.preventDefault(); moveActive(1); return; }
-  if (event.key === 'ArrowUp') { event.preventDefault(); moveActive(-1); return; }
+  if (showResults.value && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    event.preventDefault();
+    moveActive(event.key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
   if (event.key === 'Enter') {
     event.preventDefault();
-    if (intent.value || shortcut.value) execute();
-    else if (showResults.value) openResult(results.value[activeIndex.value]);
+    if (event.repeat || sending.value || selectionLost.value) return;
+    if (activeResult.value) openResult(activeResult.value);
+    else if (hasPreview.value) execute();
     else if (canSendAI.value) sendAI();
   }
 }
@@ -194,14 +233,20 @@ function onKeydown(event) {
             v-model="input"
             maxlength="300"
             autocomplete="off"
-            placeholder="输入 /help 查看语法，或直接输入待办、记账、检索关键字…"
+            :placeholder="retrying ? '输入新内容替换失败项' : '输入命令或搜索记录'"
             aria-label="输入命令或搜索"
+            aria-describedby="command-keys"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="showResults"
+            :aria-controls="showResults ? 'command-results' : undefined"
+            :aria-activedescendant="activeResult ? `command-result-${activeIndex}` : undefined"
             @keydown="onKeydown"
           />
           <button
             class="btn btn-soft btn-sm cmd-help-btn"
             type="button"
-            @click="input = input.trim() === '/help' ? '' : '/help'"
+            @click="applyExample(slashHelp ? '' : '/help')"
           >
             {{ slashHelp ? '收起语法' : '/help 语法' }}
           </button>
@@ -210,7 +255,7 @@ function onKeydown(event) {
           </button>
         </div>
 
-        <div class="command-body">
+        <div ref="bodyEl" class="command-body">
           <!-- /help 交互式语法速查面板 -->
           <div v-if="slashHelp" class="slash-help-panel">
             <div class="slash-help-head">
@@ -239,7 +284,7 @@ function onKeydown(event) {
             </div>
           </div>
 
-          <div v-else-if="!input.trim()" class="command-hint">
+          <div v-else-if="!input.trim() && !hasPreview" class="command-hint">
             <p class="hint-title">快速录入指令或全局检索（输入 <code>/help</code> 查看完整语法）</p>
             <div class="suggest">
               <button v-for="s in suggestions" :key="s" type="button" @click="applyExample(s)">{{ s }}</button>
@@ -247,37 +292,42 @@ function onKeydown(event) {
             <p class="hint-foot">本地优先解析 · 支持任务、收支、专注、饮水、运动与便签检索</p>
           </div>
 
-          <div v-else-if="intents.length || shortcut" class="command-preview">
+          <div v-else-if="hasPreview" class="command-preview" :class="{ 'is-active': selectedId === null && showResults }">
             <span class="icon-tile tile-soft"><img :src="asset('assets/icons/sparkles.svg')" alt="" /></span>
             <div class="preview-copy">
+              <p v-if="retrying" class="retry-status" role="alert">{{ reply }}</p>
               <strong v-if="shortcut">{{ describeShortcut(shortcut) }}</strong>
               <strong v-else-if="intents.length === 1">{{ preview(intents[0]) }}</strong>
               <ol v-else class="preview-list">
                 <li v-for="(item, i) in intents" :key="i">{{ i + 1 }}. {{ preview(item) }}</li>
               </ol>
-              <small v-if="shortcut">快捷动作就绪 · 按 Enter 立即执行</small>
-              <small v-else-if="intents.length > 1">本地解析 · {{ intents.length }} 项 · 确认后依次写入</small>
-              <small v-else>语法识别就绪 · 按 Enter 写入工作台</small>
+              <small v-if="shortcut">仅跳转或预填，不写入记录</small>
+              <small v-else-if="needLLM">AI 建议 · 确认后执行 {{ intents.length }} 项</small>
+              <small v-else-if="retrying && input.trim()">可直接修改输入框中的失败项</small>
+              <small v-else>本地解析 · 确认后执行 {{ intents.length }} 项</small>
             </div>
             <div class="preview-actions">
               <button class="btn btn-soft btn-sm" type="button" @click="close">取消</button>
               <button class="btn btn-primary btn-sm" type="button" @click="execute">
-                <img :src="asset('assets/icons/check.svg')" alt="" />{{ intents.length > 1 ? '确认全部' : '确认执行' }}
+                <img :src="asset('assets/icons/check.svg')" alt="" />{{ confirmLabel }}
               </button>
             </div>
           </div>
 
-          <!-- 搜索结果与命令预览可以同时出现：一句话既可能是要写入的命令，
-               也可能只是要找一条记录。写入预览在上（Enter 优先执行它），结果在下。 -->
-          <div v-if="showResults" class="command-results" :class="{ 'has-preview': intents.length || shortcut }">
+          <!-- A preview is the default. Picking a result explicitly never confirms the preview. -->
+          <div v-if="showResults" id="command-results" class="command-results" role="listbox" aria-label="搜索结果" :class="{ 'has-preview': hasPreview }">
+            <span class="results-heading" role="presentation">搜索结果 · {{ results.length }}</span>
             <button
               v-for="(item, i) in results"
               :key="item.id"
+              :id="`command-result-${i}`"
+              role="option"
+              :aria-selected="i === activeIndex"
+              tabindex="-1"
               type="button"
               class="result-row"
               :class="{ 'is-active': i === activeIndex }"
               @click="openResult(item)"
-              @mouseenter="activeIndex = i"
             >
               <span class="result-kind">{{ KIND_LABELS[item.kind] }}</span>
               <span class="result-copy">
@@ -288,7 +338,7 @@ function onKeydown(event) {
             </button>
           </div>
 
-          <div v-else-if="!slashHelp && !intents.length && !shortcut && canSendAI" class="command-ai">
+          <div v-else-if="canSendAI" class="command-ai">
             <p class="ai-copy">
               未匹配本地解析规则。确认后可将文本发送至已配置的外部服务 <strong>{{ endpointOrigin }}</strong> 进行解析。
             </p>
@@ -304,15 +354,20 @@ function onKeydown(event) {
             </div>
           </div>
 
-          <div v-else-if="!slashHelp && !intents.length && !shortcut && !showResults" class="command-message">
-            <p>{{ reply || '未匹配到对应的本地指令或历史记录。输入 /help 可查看支持的记账、任务与提醒语法规则。' }}</p>
+          <div v-else-if="input.trim() && !slashHelp && !hasPreview && !reply" class="command-message">
+            <p>没有匹配的命令或记录。输入 /help 查看语法。</p>
           </div>
 
-          <div v-if="reply && (intents.length || canSendAI)" class="command-message"><p>{{ reply }}</p></div>
+          <div v-if="reply && !retrying" class="command-message" role="status"><p>{{ reply }}</p></div>
         </div>
 
         <div class="command-foot">
-          <span><kbd>↵</kbd> 确认 <kbd>↑↓</kbd> 选择结果 <kbd>Esc</kbd> 关闭</span>
+          <span id="command-keys" class="command-keys">
+            <span v-if="selectionLost" role="status">所选结果已失效，请重新选择或修改输入</span>
+            <span v-if="enterHint"><kbd>↵</kbd> {{ enterHint }}</span>
+            <span v-if="showResults"><kbd>↑↓</kbd> 选择结果</span>
+            <span><kbd>Esc</kbd> 关闭</span>
+          </span>
           <span v-if="llmReady || sessionCount" class="command-session">
             AI 会话 #{{ session.id }} · {{ sessionCount }} 轮
             <button v-if="sessionCount || sending" type="button" class="session-reset" @click="resetSession">新会话</button>
@@ -325,19 +380,28 @@ function onKeydown(event) {
 </template>
 
 <style scoped>
-.command-overlay { align-items: flex-start; padding-top: min(12vh, 120px); }
+.command-overlay {
+  grid-template-columns: minmax(0, 1fr); align-items: start;
+  padding-top: min(12vh, 120px);
+}
 .command {
   width: min(680px, 100%); border-radius: var(--radius-card);
+  max-height: calc(88dvh - 20px); min-width: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
   box-shadow: var(--shadow-lg), inset 0 1px 0 var(--glass-rim);
   overflow: hidden; animation: modal-in var(--motion-base) var(--ease-spring);
 }
 .command-row { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 18px; border-bottom: 1px solid var(--line); }
 .command-row > img { width: 18px; height: 18px; opacity: .55; flex: 0 0 18px; }
 .command-row input { flex: 1; min-width: 0; border: 0; background: transparent; font-size: var(--text-md); outline: none; border-radius: 6px; }
-.command-row input:focus-visible { outline: none; }
+.command-row:focus-within { border-color: var(--brand); }
+.command-row input:focus-visible { outline: none; box-shadow: none; }
 .cmd-help-btn { min-height: 30px; padding: 0 10px; font-size: var(--text-meta); }
 
-.command-body { padding: 16px 18px; max-height: min(68vh, 540px); overflow-y: auto; }
+.command-body {
+  padding: 16px 18px; max-height: 540px; overflow-y: auto; overscroll-behavior: contain;
+  overflow-wrap: anywhere; scroll-padding-block: 8px;
+}
 .command-hint .hint-title { font-size: var(--text-sm); font-weight: 650; color: var(--ink-soft); margin-bottom: 10px; }
 .command-hint .hint-title code { padding: 1px 6px; border-radius: 5px; background: var(--surface-soft); border: 1px solid var(--line); font-family: var(--font-numeric); font-size: var(--text-meta); color: var(--brand-deep); }
 .suggest { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -379,19 +443,23 @@ function onKeydown(event) {
 .slash-chip:hover { border-color: var(--brand); background: var(--brand-pale); color: var(--brand-deep); }
 
 .command-preview { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.preview-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 180px; }
+.command-preview.is-active { outline: 2px solid var(--brand); outline-offset: 6px; border-radius: 8px; }
+.preview-copy { display: flex; flex-direction: column; gap: 4px; flex: 1 1 180px; min-width: 0; }
 .preview-copy strong { font-size: var(--text-body); font-weight: 650; }
 .preview-copy small { font-size: var(--text-meta); color: var(--muted); }
+.retry-status { font-weight: 600; color: var(--coral); font-size: var(--text-sm); }
 .preview-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 5px; font-size: var(--text-body); line-height: 1.55; }
 .preview-list li { overflow-wrap: anywhere; }
 .preview-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .command-ai { display: flex; flex-direction: column; gap: 12px; }
 .ai-copy { font-size: var(--text-body); color: var(--ink-soft); line-height: 1.65; }
 .ai-summary { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); color: var(--muted); }
-.command-message { font-size: var(--text-body); color: var(--ink-soft); line-height: 1.7; }
+.command-message { font-size: var(--text-body); color: var(--ink-soft); line-height: 1.7; white-space: pre-wrap; }
+.command-message:not(:first-child) { margin-top: 10px; }
 
 .command-results { display: flex; flex-direction: column; gap: 2px; }
 .command-results.has-preview { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.results-heading { font-size: var(--text-meta); color: var(--muted); margin-bottom: 4px; }
 .result-row {
   display: flex; align-items: center; gap: 10px;
   width: 100%; padding: 9px 10px; text-align: left;
@@ -399,7 +467,8 @@ function onKeydown(event) {
   background: transparent; color: var(--ink);
   transition: background-color var(--motion-fast), border-color var(--motion-fast);
 }
-.result-row.is-active { background: var(--brand-pale); border-color: color-mix(in srgb, var(--brand) 22%, transparent); }
+.result-row:hover { background: var(--surface-soft); }
+.result-row.is-active { background: var(--brand-pale); border-color: color-mix(in srgb, var(--brand) 40%, transparent); }
 .result-kind {
   flex: 0 0 auto; min-width: 38px; padding: 2px 6px; text-align: center;
   border-radius: 5px; background: var(--surface-soft); border: 1px solid var(--line);
@@ -410,15 +479,36 @@ function onKeydown(event) {
 .result-copy strong { font-size: var(--text-body); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-copy small { font-size: var(--text-2xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result-row > img { width: 14px; height: 14px; opacity: 0; flex: 0 0 14px; }
-.result-row.is-active > img { opacity: .5; }
+.result-row.is-active > img, .result-row:hover > img { opacity: .6; }
 .command-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
   padding: 10px 18px; border-top: 1px solid var(--line);
   font-size: var(--text-meta); color: var(--muted);
 }
-.command-session { display: inline-flex; align-items: center; gap: 7px; }
+.command-keys, .command-session { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.command-keys > span:not([role="status"]) { white-space: nowrap; }
+.command-keys kbd { padding: 1px 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--ink-soft); }
 .session-reset { border: 0; background: transparent; color: var(--brand-deep); padding: 0; font-size: inherit; text-decoration: underline; }
 @media (max-width: 640px) {
-  .slash-help-grid { grid-template-columns: 1fr; }
+  .command-overlay { padding: max(10px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom)); }
+  .command { max-height: calc(100dvh - max(10px, env(safe-area-inset-top)) - max(10px, env(safe-area-inset-bottom))); }
+  .command-row { gap: 6px; padding: 8px 8px 8px 12px; }
+  .command-row input { font-size: 16px; }
+  .command-row > img, .command-preview > .icon-tile { display: none; }
+  .cmd-help-btn { padding: 0 8px; min-height: 36px; }
+  .command-body { max-height: none; padding: 12px; }
+  .slash-help-grid { grid-template-columns: minmax(0, 1fr); }
+  .slash-cat { padding: 10px; }
+  .command-preview { gap: 10px; }
+  .preview-copy, .preview-actions { flex-basis: 100%; }
+  .preview-actions { justify-content: end; }
+  .preview-actions .btn { min-height: 38px; }
+  .preview-actions .btn-primary { flex: 1; }
+  .result-row { padding: 8px 6px; gap: 7px; }
+  .result-copy strong, .result-row.is-active .result-copy small {
+    white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  }
+  .result-row > img { opacity: .5; }
+  .command-foot { padding: 8px 12px; }
 }
 </style>

@@ -7,27 +7,33 @@
 // The point of the review is honesty about a finished day: what got done, what slipped, and
 // how much time actually went to focus. It is not a score.
 
+import { todayKey as dayKey } from './core.js';
 import { minutesOn } from './focus-stats.js';
 import { isDone } from './habits.js';
 
-function dayKey(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const MAX_TIMESTAMP = Date.UTC(2101, 0, 1);
+
+/** Use the local completion day; legacy rows without a usable timestamp keep their schedule. */
+export function taskCompletionDay(task) {
+  if (!task.done) return '';
+  const { completedAt } = task;
+  return Number.isSafeInteger(completedAt) && completedAt >= 0 && completedAt <= MAX_TIMESTAMP
+    ? dayKey(new Date(completedAt)) : task.date || '';
 }
 
 export function reviewFor(day, state) {
   const completed = [];
+  const finishedElsewhere = [];
   const open = [];
 
   for (const task of state.todos || []) {
-    if (task.date !== day) continue;
-    if (task.done) completed.push({ id: task.id, text: task.text, time: task.time || '' });
-    else open.push({ id: task.id, text: task.text, time: task.time || '' });
+    const taskDay = task.done ? taskCompletionDay(task) : task.date;
+    if (taskDay !== day) continue;
+    const entry = { id: task.id, text: task.text, time: task.time || '' };
+    if (!task.done) open.push(entry);
+    else if (task.date === day) completed.push(entry);
+    else finishedElsewhere.push(entry);
   }
-  // Tasks finished on this day but scheduled for another day still count as done today.
-  const finishedElsewhere = (state.todos || []).filter(task => {
-    if (!task.done || !task.completedAt || task.date === day) return false;
-    return dayKey(new Date(task.completedAt)) === day;
-  }).map(task => ({ id: task.id, text: task.text, time: task.time || '' }));
 
   const water = (state.water?.[day] || []).reduce((sum, entry) => sum + Number(entry.ml || 0), 0);
   const steps = Number(state.steps?.[day] || 0);

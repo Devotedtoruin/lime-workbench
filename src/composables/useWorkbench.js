@@ -1,5 +1,8 @@
 // 响应式全局状态中心（Vue 3 Composition API）
 import { reactive, ref, computed, watch, toRaw } from 'vue';
+import { useWorkbenchNavigation } from './useWorkbenchNavigation.js';
+import { DEFAULT_BLOCKS, layoutItems, readDashboard, sanitizeBlocksLayout, followsRoleLayout } from '../../js/dashboard.js';
+import { taskCompletionDay } from '../../js/review.js';
 import { displayNameOf, avatarOf, todayKey, monthSummary, pad } from '../../js/core.js';
 import { defaultState, parseBackup, MAX_BACKUP_CHARS, validateText, TEXT_LIMITS, COLLECTION_LIMITS } from '../../js/state.js';
 import { createStateStore, unavailableStorage, STORAGE_KEY } from '../../js/storage.js';
@@ -13,18 +16,18 @@ import {
 } from '../../js/reminders.js';
 import { CATEGORIES, parseCommand, normalizeLedgerCategory } from '../../js/command.js';
 import { remainingFocus, settleFocus, startFocus, pauseFocus, resetFocus } from '../../js/focus.js';
-import { upsertAlert, upsertAlerts, ackAlert, snoozeAlert, visibleAlerts, upcomingEntries, removeSourceAlerts } from '../../js/alerts.js';
+import { upsertAlert, upsertAlerts, deliverableReminders, ackAlert, snoozeAlert, visibleAlerts, upcomingEntries, removeSourceAlerts } from '../../js/alerts.js';
 import { selectTodayTasks, uniqueTaskById } from '../../js/tasks.js';
 import { canCompleteFocusTask, completeFocusTask, disarmFocusTasks } from '../../js/focus-task.js';
 import { upsertNote, upsertLink, deleteNote, deleteLink, reorderLink } from '../../js/workspace.js';
+import { indexLinkMeta, linkMetaKey, defaultLinkMeta, mergeLinkMeta } from '../../js/link-meta.js';
 import {
   HABIT_LIMITS, HABIT_ICONS, habitDay, normaliseHabit, checkIn, clearDay, todayProgress
 } from '../../js/habits.js';
 import { workspaceNameOf } from '../../js/branding.js';
 import { INPUT_RULES, inRange } from '../../js/input-rules.js';
 import {
-  ROLE_IDS, ROLE_PROFILES, WEBSITE_CATALOG,
-  canonicalUrlKey, getRoleProfile, getRolePresetLinks,
+  ROLE_IDS, ROLE_PROFILES, ALL_NAV_PAGES, getRoleProfile, getRolePresetLinks,
   planLinkImports, resolveRoleBlocks
 } from '../../js/roles.js';
 
@@ -34,29 +37,8 @@ const STANDUP_DRAFT_KEY = 'lime-standup-draft-v1';
 const FOCUS_CHECKPOINT_MS = 30_000;
 const MAX_BUNDLE_CHARS = 4 * MAX_BACKUP_CHARS;
 
-export const DEFAULT_BLOCKS = [
-  { id: 'role-hub', title: '职业专属工作台', span: 12, core: true },
-  { id: 'matrix', title: '四象限优先级矩阵', span: 8, widget: 'tasks' },
-  { id: 'tasks', title: '今日任务清单', span: 4, core: true },
-  { id: 'charts', title: '月度收支与分类图表', span: 8, widget: 'ledger' },
-  { id: 'ledger', title: '本月收支与预算', span: 4, widget: 'ledger' },
-  { id: 'notes', title: '工作便签（瀑布流）', span: 4, widget: 'notes' },
-  { id: 'links', title: '工作链接', span: 4, widget: 'links' },
-  { id: 'reminders', title: '近期提醒', span: 4, widget: 'reminders' },
-  { id: 'rhythm', title: '近 7 天趋势', span: 6, widget: 'rhythm' },
-  { id: 'review', title: '今日复盘', span: 6, widget: 'work' }
-];
-
-export const SPORTS = [
-  { id: 'run', label: '跑步', icon: 'run', met: 9.8 },
-  { id: 'walk', label: '走路', icon: 'hike', met: 3.5 },
-  { id: 'bike', label: '骑行', icon: 'bike', met: 7.5 },
-  { id: 'swim', label: '游泳', icon: 'swim', met: 8.0 },
-  { id: 'gym', label: '力量', icon: 'weights', met: 6.0 },
-  { id: 'yoga', label: '瑜伽', icon: 'meditate', met: 3.0 },
-  { id: 'ball', label: '球类', icon: 'pingpong', met: 7.0 },
-  { id: 'hike', label: '徒步', icon: 'hike', met: 6.0 }
-];
+export { DEFAULT_BLOCKS };
+export { SPORTS } from '../../js/sports.js';
 
 export const PAGE_LABELS = {
   home: '今天',
@@ -93,9 +75,8 @@ export function useWorkbench() {
   const replacementRevision = ref(0);
   const nowTick = ref(Date.now());
   const minuteTick = ref(Date.now());
-  const pageFromUrl = () => new URLSearchParams(location.search).get('page');
-  const validPage = name => Object.hasOwn(PAGE_LABELS, name) ? name : 'home';
-  const currentPage = ref(validPage(pageFromUrl()));
+  const navigation = useWorkbenchNavigation();
+  const { currentPage, goto } = navigation;
   function syncDocumentTitle() {
     document.title = `${workspaceNameOf(state.settings)} · ${PAGE_LABELS[currentPage.value] || '今天'}`;
   }
@@ -104,7 +85,6 @@ export function useWorkbench() {
 
   // 侧边栏状态（极简悬浮可折叠岛 + 移动端隐藏式抽屉）
   const railCollapsed = ref(false);
-  const mobileDrawerOpen = ref(false);
   const breakOpen = ref(false);
   const ledgerDialogOpen = ref(false);
   const editingLedgerRecord = ref(null);
@@ -143,20 +123,61 @@ export function useWorkbench() {
   }
 
   // 首页看板布局（顺序与跨列宽度持久化 + 模块显隐同步）
+  let layoutCustomized = false;
   function loadSavedBlocks() {
-    try { return sanitizeBlocksLayout(JSON.parse(localStore.getItem(BLOCKS_LAYOUT_KEY))); }
-    catch { return sanitizeBlocksLayout(null); }
+    let saved;
+    try { saved = JSON.parse(localStore.getItem(BLOCKS_LAYOUT_KEY)); } catch { /* use the role default */ }
+    const layout = readDashboard(saved, extState.roleId);
+    layoutCustomized = layout.customized;
+    return layout.blocks;
   }
   const blocks = ref(loadSavedBlocks());
-  function persistBlocksLayout() {
+  const followsRole = () => !layoutCustomized && followsRoleLayout(blocks.value, extState, appearance.widgets);
+
+  // Stage preferences before any paired data write. Compensate only our own
+  // writes, never replacing a newer value saved by another tab.
+  function commitDashboard({ layout, customized = true, prefs, previous = new Map() }, commit = () => true) {
+    const staged = new Map();
+    const remember = key => {
+      if (!previous.has(key)) previous.set(key, localStore.getItem(key));
+    };
+    let committed = false;
     try {
-      localStore.setItem(BLOCKS_LAYOUT_KEY, JSON.stringify(blocks.value.map(b => ({ id: b.id, span: b.span }))));
-      return true;
+      if (layout) {
+        remember(BLOCKS_LAYOUT_KEY);
+        const encoded = JSON.stringify({ blocks: layoutItems(layout), customized });
+        localStore.setItem(BLOCKS_LAYOUT_KEY, encoded);
+        staged.set(BLOCKS_LAYOUT_KEY, encoded);
+      }
+      if (prefs) {
+        remember(APPEARANCE_STORAGE_KEY);
+        if (!saveAppearance(prefs, localStore)) throw new Error('外观写入失败');
+        staged.set(APPEARANCE_STORAGE_KEY, JSON.stringify(prefs));
+      }
+      committed = commit();
     } catch {
-      blocks.value = loadSavedBlocks();
-      showToast('看板布局保存失败，请检查本地存储');
-      return false;
+      showToast('看板布局或外观保存失败，请检查本地存储');
+    } finally {
+      if (!committed) {
+        for (const [key, value] of staged) {
+          try {
+            if (localStore.getItem(key) !== value) continue;
+            if (previous.get(key) === null) localStore.removeItem(key);
+            else localStore.setItem(key, previous.get(key));
+          } catch { showToast('部分偏好未能恢复，请刷新并核对'); }
+        }
+      }
     }
+    if (!committed) return false;
+    if (layout) {
+      layoutCustomized = customized;
+      blocks.value = layout;
+    }
+    if (prefs) {
+      Object.assign(appearance, prefs);
+      syncThemeDOM();
+    }
+    return true;
   }
   function isBlockVisible(blockOrId) {
     const block = typeof blockOrId === 'string'
@@ -179,13 +200,12 @@ export function useWorkbench() {
     const idx = list.indexOf(visible[pos]);
     const target = list.indexOf(visible[pos + delta]);
     [list[idx], list[target]] = [list[target], list[idx]];
-    blocks.value = list;
-    persistBlocksLayout();
+    return commitDashboard({ layout: list });
   }
   function setBlockSpan(blockId, span) {
     const validSpan = [4, 6, 8, 12].includes(Number(span)) ? Number(span) : 4;
-    blocks.value = blocks.value.map(b => b.id === blockId ? { ...b, span: validSpan } : b);
-    persistBlocksLayout();
+    const layout = blocks.value.map(b => b.id === blockId ? { ...b, span: validSpan } : b);
+    return commitDashboard({ layout });
   }
   function toggleBlockVisible(blockId) {
     const block = blocks.value.find(b => b.id === blockId);
@@ -194,27 +214,22 @@ export function useWorkbench() {
     const hiddenBlocks = currentlyVisible
       ? [...extState.hiddenBlocks, block.id]
       : extState.hiddenBlocks.filter(id => id !== block.id);
-    if (!persist(null, { hiddenBlocks })) return;
-    if (!currentlyVisible && block.widget && appearance.widgets?.[block.widget] === false) {
-      updateAppearance({ widgets: { ...appearance.widgets, [block.widget]: true } });
-    }
+    const prefs = !currentlyVisible && block.widget && appearance.widgets?.[block.widget] === false
+      ? { ...toRaw(appearance), widgets: { ...appearance.widgets, [block.widget]: true } } : null;
+    return commitDashboard({ layout: blocks.value, prefs }, () => persist(null, { hiddenBlocks }));
   }
   function resetBlocksLayout() {
-    const resolved = resolveRoleBlocks(extState.roleId, DEFAULT_BLOCKS);
-    if (!persist(null, { hiddenBlocks: resolved.hiddenBlocks })) return;
-    if (applyLayoutDefaults(resolved)) showToast(`已恢复「${currentRole.value.name}」默认看板布局`);
-  }
-  function applyLayoutDefaults(resolved) {
-    blocks.value = resolved.blocks;
-    if (!persistBlocksLayout()) return false;
-    const allTrue = Object.fromEntries(WIDGET_NAMES.map(name => [name, true]));
-    return updateAppearance({ widgets: allTrue });
+    const { blocks: layout, hiddenBlocks } = resolveRoleBlocks(extState.roleId, DEFAULT_BLOCKS);
+    const prefs = { ...toRaw(appearance), widgets: Object.fromEntries(WIDGET_NAMES.map(name => [name, true])) };
+    const saved = commitDashboard({ layout, customized: false, prefs }, () => persist(null, { hiddenBlocks }));
+    if (saved) showToast(`已恢复「${currentRole.value.name}」默认看板布局`);
+    return saved;
   }
 
   // 多职业身份角色、模块映射与常用网站预设包
   const currentRole = computed(() => getRoleProfile(extState.roleId));
   const visibleNavPages = computed(() => {
-    if (extState.showAllModules) return PAGE_ORDER;
+    if (extState.showAllModules) return ALL_NAV_PAGES;
     return currentRole.value.navPages;
   });
 
@@ -225,7 +240,7 @@ export function useWorkbench() {
     for (const link of list) {
       if (state.links.length >= COLLECTION_LIMITS.links) break;
       try {
-        state.links = upsertLink(state.links, { ...link, id: nextId() });
+        state.links = upsertLink(state.links, { ...link, id: nextLinkId() });
         added++;
       } catch { /* skip invalid entry */ }
     }
@@ -233,20 +248,30 @@ export function useWorkbench() {
   }
 
   function importWebsitePresets(candidates, { silent = false } = {}) {
+    const indexed = linkIndex.value;
     const added = stageWebsitePresets(candidates);
-    if (added && !save()) return 0;
+    const patch = indexed === extState.linkMeta ? null : { linkMeta: indexed };
+    if (added && !persist(state, patch, { checkRelated: true })) return 0;
     if (!silent) showToast(added ? `已导入 ${added} 个常用网站` : '常用链接已达上限或没有新网站');
     return added;
   }
 
-  function applyRoleFrame(roleId, { applyLayout = true, seedLinks = true, silent = false } = {}) {
+  function applyRoleFrame(roleId, { applyLayout = followsRole(), seedLinks = false, silent = false } = {}) {
     const profile = getRoleProfile(roleId);
     const resolved = applyLayout && resolveRoleBlocks(profile.id, DEFAULT_BLOCKS);
-    const imported = seedLinks ? stageWebsitePresets(getRolePresetLinks(profile.id)) : 0;
+    let imported = 0;
     const patch = { roleId: profile.id, roleChosen: true, roleLinksSeeded: seedLinks || extState.roleLinksSeeded };
     if (resolved) patch.hiddenBlocks = resolved.hiddenBlocks;
-    if (!persist(imported ? state : null, patch)) return false;
-    if (resolved && !applyLayoutDefaults(resolved)) return false;
+    const layout = resolved ? resolved.blocks : !layoutCustomized && profile.id !== extState.roleId ? blocks.value : null;
+    const saved = commitDashboard({ layout, customized: !resolved }, () => {
+      if (seedLinks) {
+        const indexed = linkIndex.value;
+        imported = stageWebsitePresets(getRolePresetLinks(profile.id));
+        if (imported && indexed !== extState.linkMeta) patch.linkMeta = indexed;
+      }
+      return persist(imported ? state : null, patch);
+    });
+    if (!saved) return false;
 
     if (!extState.showAllModules && !profile.navPages.includes(currentPage.value)) {
       goto('home');
@@ -270,6 +295,11 @@ export function useWorkbench() {
 
   // 跨页快捷预填状态与日报草稿持久化
   const prefillState = reactive({ sport: null, water: null, steps: null, reminder: null, todo: null, ledger: null, note: null, link: null, kind: '' });
+  // A lazy view may never mount. Expire its payload at the next committed
+  // navigation, before the new destination receives its own prefill.
+  watch(navigation.navigationRevision, () => {
+    if (prefillState.kind) consumePrefill(prefillState.kind);
+  }, { flush: 'sync' });
   function consumePrefill(page) {
     const data = prefillState[page];
     prefillState[page] = null;
@@ -360,7 +390,9 @@ export function useWorkbench() {
   const toastMessage = ref('');
   const toastVisible = ref(false);
   let toastTimer = null;
+  let toastRevision = 0;
   function showToast(msg) {
+    toastRevision++;
     toastMessage.value = msg;
     toastVisible.value = true;
     clearTimeout(toastTimer);
@@ -397,14 +429,18 @@ export function useWorkbench() {
 
   // Main changes are optimistic; extensions are staged and adopted only after both writes.
   let retryBackgroundAt = 0;
+  let mainQuotaBlocked = false;
   function save() {
     return persist(state);
   }
-  function persist(candidate, patch = null, { replacement = false, reset = false, checkRelated = false } = {}) {
+  function persist(candidate, patch = null, { replacement = false, reset = false, checkRelated = false, requireExtensions = false } = {}) {
     try {
       if (!replacement && store.readError) throw store.readError;
       // A missing patch can itself be stale (e.g. a different tab just enabled recurrence).
-      if (checkRelated && !patch) extensions.assertUnchanged();
+      if ((checkRelated || requireExtensions) && !patch) {
+        extensions.assertUnchanged();
+        if (requireExtensions && extensions.blocked) throw new Error('关联的扩展记录无法读取，已保留原数据');
+      }
       if (checkRelated && !candidate) store.assertUnchanged();
       const writeMain = () => {
         if (!candidate) return;
@@ -423,7 +459,8 @@ export function useWorkbench() {
         Object.assign(state, candidate);
         replacementRevision.value++;
       }
-      if (candidate) {
+      if (candidate) mainQuotaBlocked = false;
+      if (!mainQuotaBlocked) {
         retryBackgroundAt = 0;
         storageBlocked.value = false;
         storageReadOnly.value = false;
@@ -434,7 +471,10 @@ export function useWorkbench() {
       if (error?.code === 'STORAGE_CONFLICT' || store.readError) cancelUndo();
       if (patch || reset || error?.code === 'STORAGE_CONFLICT') refreshExtensions();
       const quota = ['QuotaExceededError', 'NS_ERROR_DOM_QUOTA_REACHED'].includes(error?.name);
-      if (quota) retryBackgroundAt = Date.now() + FOCUS_CHECKPOINT_MS;
+      if (quota && candidate) {
+        mainQuotaBlocked = true;
+        retryBackgroundAt = Date.now() + FOCUS_CHECKPOINT_MS;
+      }
       if (!store.canWrite || quota) storageBlocked.value = true;
       storageReadOnly.value = !store.canWrite;
       const message = String(error?.message || '');
@@ -463,6 +503,7 @@ export function useWorkbench() {
       if (!latest) return;
       cancelUndo();
       Object.assign(state, latest);
+      mainQuotaBlocked = false;
       storageBlocked.value = false;
     } catch { storageBlocked.value = true; }
     finally { storageReadOnly.value = !store.canWrite; }
@@ -471,7 +512,12 @@ export function useWorkbench() {
     if (event.storageArea && event.storageArea !== localStore) return;
     if (event.key === STORAGE_KEY || event.key === null) refreshFromStorage();
     if (event.key === EXT_STORAGE_KEY || event.key === null) refreshExtensions();
-    if (event.key === BLOCKS_LAYOUT_KEY || event.key === null) blocks.value = loadSavedBlocks();
+    if (event.key === BLOCKS_LAYOUT_KEY || event.key === EXT_STORAGE_KEY || event.key === null) blocks.value = loadSavedBlocks();
+    if (event.key === APPEARANCE_STORAGE_KEY || event.key === null) {
+      Object.assign(appearance, loadAppearance(localStore));
+      appearance.opacity = Math.max(0.45, appearance.opacity);
+      syncThemeDOM();
+    }
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
@@ -523,76 +569,6 @@ export function useWorkbench() {
     }
     Object.assign(appearance, defaultAppearance());
     syncThemeDOM();
-  }
-
-  // 路由导航
-  //
-  // Page changes run inside a View Transition when the browser supports it, so the old view
-  // and the new one cross-fade over one frame instead of blinking. The nav order decides the
-  // direction: moving down the rail slides the new page in from below, moving up slides it in
-  // from above, which gives the rail a spatial memory. Firefox without support simply swaps
-  // immediately — the same page, just without the transition.
-  const PAGE_ORDER = ['home', 'todo', 'projects', 'study', 'standup', 'calendar', 'bookmarks', 'notes', 'toolbox', 'ledger', 'habits', 'sport', 'weather', 'me'];
-  const todoFilter = ref('today');
-  const toolboxTarget = ref({ group: '', tool: '', ts: 0 });
-  const focusEntity = ref({ kind: '', id: null, ts: 0 });
-  function openToolbox(group = '', tool = '') {
-    toolboxTarget.value = { group: String(group || ''), tool: String(tool || ''), ts: Date.now() };
-    goto('toolbox');
-  }
-  function openEntity(item) {
-    if (!item || !item.page) return;
-    focusEntity.value = {
-      kind: String(item.kind || ''),
-      id: item.entityId ?? null,
-      ts: Date.now()
-    };
-    goto(item.page);
-  }
-
-  function commitPage(target) {
-    currentPage.value = target;
-    mobileDrawerOpen.value = false;
-    const url = new URL(location.href);
-    url.searchParams.set('page', target);
-    history.pushState({ page: target }, '', url);
-    document.title = `${workspaceNameOf(state.settings)} · ${PAGE_LABELS[target]}`;
-    window.scrollTo({ top: 0, behavior: 'instant' });
-  }
-
-  let viewTransitionBusy = false;
-  let pendingNavigation = null;
-
-  function goto(page, filter = null) {
-    const target = validPage(page);
-    if (filter) todoFilter.value = filter;
-
-    // A navigation during an in-flight transition must not call commitPage(): the running
-    // transition's update callback would overwrite it. Remember the last target and replay it.
-    if (viewTransitionBusy) {
-      pendingNavigation = { page: target, filter };
-      return;
-    }
-
-    const from = PAGE_ORDER.indexOf(currentPage.value);
-    const to = PAGE_ORDER.indexOf(target);
-    const direction = to === from ? 0 : to > from ? 1 : -1;
-    document.documentElement.dataset.navDir = direction > 0 ? 'down' : direction < 0 ? 'up' : '';
-
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (typeof document.startViewTransition !== 'function' || reduced || target === currentPage.value) {
-      commitPage(target);
-      return;
-    }
-    viewTransitionBusy = true;
-    const transition = document.startViewTransition(() => commitPage(target));
-    const finish = () => {
-      viewTransitionBusy = false;
-      const pending = pendingNavigation;
-      pendingNavigation = null;
-      if (pending) goto(pending.page, pending.filter);
-    };
-    transition.finished.then(finish, finish);
   }
 
   // 个人形象计算属性（彻底废除独立 Logo，统一展示个人头像 + 昵称 + 工作台名称）
@@ -762,7 +738,7 @@ export function useWorkbench() {
     const metrics = todayShift.value;
     const breakText = s.breakStart && s.breakEnd ? ` · 午休 ${s.breakStart}–${s.breakEnd}` : '';
     if (isRest) {
-      return { kicker: '今天休息', value: '周末愉快', sub: `默认班次 ${s.onTime}–${s.offTime}`, quiet: true };
+      return { kicker: '今天休息', value: '好好休息', sub: `默认班次 ${s.onTime}–${s.offTime}`, quiet: true, isRest: true };
     }
     if (metrics.before) {
       return { kicker: '待上班', value: `${s.onTime} 上班`, sub: `今日工作时段 ${metrics.range}${breakText}`, quiet: true };
@@ -801,8 +777,7 @@ export function useWorkbench() {
     });
     const studyTotalMin = dailyStudy.reduce((a, b) => a + b, 0);
     const doneCount = (state.todos || []).filter(t => {
-      if (!t.done || !t.completedAt) return false;
-      const day = todayKey(new Date(t.completedAt));
+      const day = taskCompletionDay(t);
       return day >= weekAgoKey && day <= todayStr.value;
     }).length;
     return { sportCount, studyTotalMin, doneCount, dailyStudy };
@@ -816,7 +791,7 @@ export function useWorkbench() {
     const records = [raw.todos, raw.ledger, raw.sport, raw.habits, raw.notes, raw.links, raw.settings.ledgerTemplates,
       raw.settings.workTemplates, raw.settings.workSchedule];
     let id = Math.max(Date.now(), lastId + 1);
-    while (records.some(list => list?.some(row => Number(row.id) === id))) id++;
+    while (records.some(list => list?.some(row => Number(row.id) === id)) || raw.ledger.some(row => Number(row.templateId) === id)) id++;
     return (lastId = id);
   }
 
@@ -1322,7 +1297,7 @@ export function useWorkbench() {
   function addLedgerRecord(record) {
     return persistLedgerRecord(record, null);
   }
-  function persistLedgerRecord({ type = 'expense', amount, note = '', cat = CATEGORIES[0], date = todayKey() }, patch) {
+  function persistLedgerRecord({ type = 'expense', amount, note = '', cat = CATEGORIES[0], date = todayKey() }, patch, source = {}) {
     if (state.ledger.length >= COLLECTION_LIMITS.ledger) {
       showToast(`账目最多保存 ${COLLECTION_LIMITS.ledger} 条，请先导出并清理`);
       return false;
@@ -1339,6 +1314,7 @@ export function useWorkbench() {
     }
     const when = /^\d{4}-\d{2}-\d{2}$/.test(String(date)) ? date : todayKey();
     state.ledger.unshift({
+      ...source,
       id: nextId(),
       type: type === 'income' ? 'income' : 'expense',
       amount: amt,
@@ -1347,6 +1323,16 @@ export function useWorkbench() {
       date: when
     });
     return persist(state, patch);
+  }
+
+  // Project names, amounts and dates can all collide or change. Only a linked income
+  // can release its own paid flag, and only if it is the last such entry.
+  function releasePayment(entry) {
+    if (!entry.projectId || state.ledger.some(r => r !== entry && r.projectId === entry.projectId)) return null;
+    const project = extState.projects.find(p => p.id === entry.projectId);
+    if (!project?.paidRecorded) return null;
+    return { projects: extState.projects.map(p => p === project
+      ? { ...p, paidRecorded: false, paidAt: 0, updatedAt: Date.now() } : p) };
   }
 
   function updateLedgerRecord(id, { type, amount, note, cat, date }) {
@@ -1363,6 +1349,7 @@ export function useWorkbench() {
       return false;
     }
     const when = /^\d{4}-\d{2}-\d{2}$/.test(String(date ?? item.date)) ? String(date ?? item.date) : item.date;
+    if (when !== item.date && conflictsWithScheduledEntry(item.templateId, when)) return false;
     Object.assign(item, {
       type: (type ?? item.type) === 'income' ? 'income' : 'expense',
       amount: amt,
@@ -1370,7 +1357,10 @@ export function useWorkbench() {
       cat: normalizeLedgerCategory((cat ?? item.cat) || CATEGORIES[0]),
       date: when
     });
-    if (!save()) return false;
+    const unlink = item.type !== 'income' && !!item.projectId;
+    const patch = unlink ? releasePayment(item) : null;
+    if (unlink) delete item.projectId;
+    if (!persist(state, patch, { requireExtensions: unlink })) return false;
     showToast('账目已更新');
     return true;
   }
@@ -1498,16 +1488,29 @@ export function useWorkbench() {
     save();
   }
 
+  function hasPosted(templateId, date) {
+    return state.ledger.some(r => r.date === date && r.templateId != null && String(r.templateId) === String(templateId));
+  }
+
+  function conflictsWithScheduledEntry(templateId, date) {
+    if (templateId == null) return false;
+    const template = state.settings.ledgerTemplates.find(t => String(t.id) === String(templateId));
+    if (!['daily', 'weekday'].includes(template?.frequency) || !hasPosted(templateId, date)) return false;
+    showToast(`「${template.name}」在 ${date} 已入账，未重复记录`);
+    return true;
+  }
+
   function applyLedgerTemplate(template, date = todayKey()) {
     if (!template) return false;
     if (template.frequency === 'monthly') return confirmMonthlyBill(template.id, date);
-    return addLedgerRecord({
+    if (conflictsWithScheduledEntry(template.id, date)) return false;
+    return persistLedgerRecord({
       type: template.type,
       amount: template.amount,
       note: template.note || template.name,
       cat: template.cat,
       date
-    });
+    }, null, { templateId: template.id });
   }
 
   function saveLedgerTemplate() {
@@ -1523,13 +1526,10 @@ export function useWorkbench() {
     for (const template of state.settings.ledgerTemplates || []) {
       if (!template.enabled || template.lastPosted === date) continue;
       if (template.frequency !== 'daily' && !(weekday && template.frequency === 'weekday')) continue;
-      const duplicate = state.ledger.some(r => r.date === date && r.type === template.type &&
-        Number(r.amount).toFixed(2) === Number(template.amount).toFixed(2) &&
-        r.note === (template.note || template.name) && r.cat === template.cat);
-      if (duplicate) { template.lastPosted = date; changed = true; continue; }
+      if (hasPosted(template.id, date)) { template.lastPosted = date; changed = true; continue; }
       if (state.ledger.length >= COLLECTION_LIMITS.ledger) break;
       state.ledger.unshift({
-        id: nextId(), type: template.type, amount: template.amount,
+        id: nextId(), templateId: template.id, type: template.type, amount: template.amount,
         note: template.note || template.name, cat: template.cat, date
       });
       template.lastPosted = date;
@@ -1601,7 +1601,7 @@ export function useWorkbench() {
       return 0;
     }
     for (const t of templates) {
-      state.ledger.unshift({ id: nextId(), type: t.type, amount: t.amount, note: t.note || t.name,
+      state.ledger.unshift({ id: nextId(), templateId: t.id, type: t.type, amount: t.amount, note: t.note || t.name,
         cat: t.cat || CATEGORIES[0], date });
       t.lastPosted = date;
     }
@@ -1659,13 +1659,29 @@ export function useWorkbench() {
 
   function deleteLedgerRecord(id) {
     const idx = state.ledger.findIndex(r => r.id === id);
-    if (idx < 0) return;
+    if (idx < 0) return false;
     const removed = { ...state.ledger[idx] };
+    // A loaded entry can share the current millisecond with its replacement.
+    if (removed.id === Date.now()) lastId = Math.max(lastId, removed.id);
+    const paidAt = removed.projectId && extState.projects.find(p => p.id === removed.projectId)?.paidAt;
     state.ledger.splice(idx, 1);
-    if (!save()) return;
+    const patch = releasePayment(removed);
+    if (!persist(state, patch, { requireExtensions: !!removed.projectId })) return false;
     showUndo(`已删除账目「${removed.note}」`, () => {
-      if (restoreRow(state.ledger, idx, removed)) save();
+      let restore = null;
+      if (conflictsWithScheduledEntry(removed.templateId, removed.date)) return;
+      if (removed.projectId) {
+        const project = extState.projects.find(p => p.id === removed.projectId);
+        if (project?.paidRecorded || state.ledger.some(r => r.projectId === removed.projectId)) {
+          showToast('项目已重新入账，未重复恢复收入');
+          return;
+        }
+        if (project) restore = { projects: extState.projects.map(p => p === project
+          ? { ...p, paidRecorded: true, paidAt: paidAt || Date.now(), updatedAt: Date.now() } : p) };
+      }
+      if (restoreRow(state.ledger, idx, removed)) persist(state, restore, { requireExtensions: !!removed.projectId });
     });
+    return true;
   }
 
   // 运动操作
@@ -1781,22 +1797,28 @@ export function useWorkbench() {
     if (!applyFocusSettlement(settleFocus(session, now))) retryBackgroundAt = now + FOCUS_CHECKPOINT_MS;
   }
 
-  function applyFocusSettlement(result) {
+  function applyFocusSettlement(result, minutes) {
     const completed = result.completionContext;
     if (result.completed && completed) {
       try {
         state.pendingAlerts = upsertAlert(state.pendingAlerts, {
           sourceKind: 'focus',
-          sourceId: 'focus',
+          sourceId: `focus-${completed.dueAt}`,
           label: '专注时段已完成',
-          text: completed.text || '本次专注已结束，可安排休息或开始下一项任务。',
+          text: completed.text.trim() || '本次专注已结束，可安排休息或开始下一项任务。',
           icon: 'alarm',
           dueAt: completed.dueAt,
           snoozedUntil: null,
           ...(completed.taskId !== null ? { taskId: completed.taskId } : {})
         }, Date.now());
-      } catch { /* ignore */ }
+      } catch (error) {
+        // Keep the original timer/cursor intact so acknowledgement can free a slot
+        // and the next checkpoint can credit this exact occurrence once.
+        showToast(error instanceof RangeError ? '专注提醒暂未保存，请先处理待确认提醒' : '专注提醒格式异常，未更改原计时');
+        return false;
+      }
     }
+    if (minutes !== undefined) state.settings.focusMinutes = minutes;
     for (const [day, seconds] of Object.entries(result.dayCredits)) {
       state.study[day] = (state.study[day] || 0) + seconds;
     }
@@ -1823,11 +1845,10 @@ export function useWorkbench() {
       showToast('专注时长需为 1–180 分钟整数');
       return false;
     }
-    if (!reset) state.settings.focusMinutes = mins;
     const now = Date.now();
     const result = resetFocus(state.focus, now, mins * 60);
     if (start) result.session = startFocus(result.session, now).session;
-    return applyFocusSettlement(result);
+    return applyFocusSettlement(result, reset ? undefined : mins);
   }
 
   function linkTaskToFocus(taskId, goStudy = false) {
@@ -1916,55 +1937,39 @@ export function useWorkbench() {
   }
 
   // 网址导航与常用链接操作（Workspace + linkMeta）
-  function getLinkMeta(url) {
-    const key = canonicalUrlKey(url);
-    const saved = extState.linkMeta?.[key];
-    if (saved) return saved;
-    const matched = WEBSITE_CATALOG.find(item => canonicalUrlKey(item.url) === key);
-    return {
-      category: matched?.category || '通用效率',
-      desc: matched?.desc || '',
-      pinned: false,
-      visits: 0,
-      lastVisitedAt: 0
-    };
+  const linkIndex = computed(() => indexLinkMeta(state.links, extState.linkMeta));
+  function nextLinkId() {
+    let id = nextId();
+    while (Object.hasOwn(extState.linkMeta, linkMetaKey(id))) id = nextId();
+    return id;
   }
-  function nextLinkMeta(url, patch = {}) {
-    const key = canonicalUrlKey(url);
-    if (!key) return;
-    const prev = getLinkMeta(url);
-    return {
-      ...extState.linkMeta,
-      [key]: {
-        category: patch.category !== undefined ? String(patch.category || '通用效率').slice(0, 24) : prev.category,
-        desc: patch.desc !== undefined ? String(patch.desc || '').slice(0, 120) : prev.desc,
-        pinned: patch.pinned !== undefined ? Boolean(patch.pinned) : prev.pinned,
-        visits: patch.visits !== undefined ? Math.max(0, Number(patch.visits) || 0) : prev.visits,
-        lastVisitedAt: patch.lastVisitedAt !== undefined ? Math.max(0, Number(patch.lastVisitedAt) || 0) : prev.lastVisitedAt
-      }
-    };
+  function getLinkMeta(url, id = state.links.find(link => link.url === url)?.id) {
+    return linkIndex.value[linkMetaKey(id)] ?? defaultLinkMeta(url);
   }
-  function updateLinkMeta(url, patch) {
-    const linkMeta = nextLinkMeta(url, patch);
-    return Boolean(linkMeta) && persist(null, { linkMeta }, { checkRelated: true });
+  function updateLinkMeta(url, patch, id = state.links.find(link => link.url === url)?.id) {
+    if (!state.links.some(link => link.id === id && link.url === url)) return false;
+    const linkMeta = { ...linkIndex.value, [linkMetaKey(id)]: mergeLinkMeta(getLinkMeta(url, id), patch) };
+    return persist(null, { linkMeta }, { checkRelated: true });
   }
-  function toggleLinkPin(url) {
-    const cur = getLinkMeta(url);
-    updateLinkMeta(url, { pinned: !cur.pinned });
+  function toggleLinkPin(url, id) {
+    return updateLinkMeta(url, { pinned: !getLinkMeta(url, id).pinned }, id);
   }
-  function recordLinkVisit(url) {
-    const cur = getLinkMeta(url);
-    updateLinkMeta(url, { visits: (cur.visits || 0) + 1, lastVisitedAt: Date.now() });
+  function recordLinkVisit(url, id) {
+    return updateLinkMeta(url, { visits: getLinkMeta(url, id).visits + 1, lastVisitedAt: Date.now() }, id);
   }
 
   function saveLinkRecord({ id, title, url, category, desc, pinned }) {
     try {
       const record = { title: String(title || '').trim(), url: String(url || '').trim() };
-      record.id = id ? Number(id) : nextId();
-      state.links = upsertLink(state.links || [], record, Date.now());
-      const saved = state.links.find(link => link.id === record.id);
+      record.id = id ? Number(id) : nextLinkId();
+      const links = upsertLink(state.links, record, Date.now());
+      const saved = links.find(link => link.id === record.id);
+      const key = linkMetaKey(record.id);
+      const indexed = linkIndex.value;
       const patch = category === undefined && desc === undefined && pinned === undefined
-        ? null : { linkMeta: nextLinkMeta(saved.url, { category, desc, pinned }) };
+        ? (indexed === extState.linkMeta ? null : { linkMeta: indexed })
+        : { linkMeta: { ...indexed, [key]: mergeLinkMeta(indexed[key] ?? defaultLinkMeta(saved.url), { category, desc, pinned }) } };
+      state.links = links;
       return persist(state, patch, { checkRelated: true });
     } catch (err) {
       showToast(err.message || '请输入有效的名称和 https:// 网址');
@@ -1976,10 +1981,13 @@ export function useWorkbench() {
     const index = state.links.findIndex(l => l.id === id);
     const target = state.links[index];
     if (!target) return;
+    const key = linkMetaKey(id);
+    const { [key]: prev, ...linkMeta } = linkIndex.value;
     state.links = deleteLink(state.links, id);
-    if (!save()) return;
+    if (!persist(state, prev ? { linkMeta } : null, { checkRelated: true })) return;
     showUndo(`已删除链接「${target.title}」`, () => {
-      if (restoreRow(state.links, index, target)) save();
+      if (!restoreRow(state.links, index, target)) return;
+      persist(state, prev ? { linkMeta: { ...extState.linkMeta, [key]: prev } } : null, { checkRelated: true });
     });
   }
 
@@ -2063,11 +2071,14 @@ export function useWorkbench() {
     const target = before.find(p => p.id === projectId);
     if (!target) return false;
     const index = before.indexOf(target);
-    if (!persist(null, { projects: before.filter(p => p.id !== projectId) })) return false;
+    const hasIncome = () => state.ledger.some(r => r.projectId === projectId);
+    const hadIncome = hasIncome();
+    if (!persist(null, { projects: before.filter(p => p.id !== projectId) }, { checkRelated: true })) return false;
     showUndo(`已删除「${target.name}」`, () => {
       const projects = [...extState.projects];
       if (projects.length >= 80) return showToast('项目已满，无法恢复');
-      if (restoreRow(projects, index, target)) persist(null, { projects });
+      const restored = hadIncome && !hasIncome() ? { ...target, paidRecorded: false, paidAt: 0 } : target;
+      if (restoreRow(projects, index, restored)) persist(null, { projects }, { checkRelated: true });
     });
     return true;
   }
@@ -2154,7 +2165,7 @@ export function useWorkbench() {
   function recordProjectPaymentToLedger(selected, amount, noteLabel = '') {
     const project = extState.projects.find(p => p.id === selected?.id);
     if (!project) return false;
-    if (project.paidRecorded) {
+    if (project.paidRecorded || state.ledger.some(r => r.projectId === project.id)) {
       showToast('该项目款项已全额入账，如需调整请前往账本编辑');
       return false;
     }
@@ -2170,7 +2181,7 @@ export function useWorkbench() {
       amount: val,
       cat: '💼 收入',
       note: `${project?.name || '客户项目'}${noteLabel ? ` · ${noteLabel}` : ' 回款'}`
-    }, { projects });
+    }, { projects }, { projectId: project.id });
     if (ok) {
       showToast(`已记入账本收入 ¥${val.toFixed(2)}`);
     }
@@ -2404,7 +2415,7 @@ export function useWorkbench() {
     if (!store.canWrite || now < retryBackgroundAt) return;
     checkpointFocus(now);
     if (now < retryBackgroundAt) return;
-    const due = scanDue(toRaw(state.reminders), now);
+    const due = deliverableReminders(scanDue(toRaw(state.reminders), now), state.pendingAlerts);
     if (due.length > 0) {
       try {
         const pending = upsertAlerts(state.pendingAlerts, due.map(r => ({
@@ -2428,9 +2439,6 @@ export function useWorkbench() {
   // 初始化应用外观与路由监听
   syncThemeDOM();
   checkpointFocus(Date.now(), true);
-  window.addEventListener('popstate', e => {
-    currentPage.value = validPage(e.state?.page || pageFromUrl());
-  });
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (appearance.theme === 'system') syncThemeDOM();
   });
@@ -2441,20 +2449,25 @@ export function useWorkbench() {
     if (shortcut.kind === 'prefill' && shortcut.payload) {
       const slot = shortcut.page === 'habits' ? shortcut.payload.field : shortcut.page === 'calendar' ? 'reminder' : shortcut.page;
       if (!Object.hasOwn(prefillState, slot) || slot === 'kind') return false;
-      prefillState[slot] = { ...shortcut.payload, ts: Date.now() };
-      prefillState.kind = slot;
-      if (shortcut.page === 'todo' && shortcut.payload.text) {
-        goto('todo');
-        showToast(`已为你带入「${shortcut.payload.text}」`);
-        return true;
-      }
+      return goto(shortcut.page, null, () => {
+        prefillState[slot] = { ...shortcut.payload, ts: Date.now() };
+        prefillState.kind = slot;
+        if (shortcut.page === 'todo' && shortcut.payload.text) showToast(`已为你带入「${shortcut.payload.text}」`);
+      });
     }
-    goto(shortcut.page);
-    return true;
+    return goto(shortcut.page);
   }
 
   // 快捷命令执行器：本地解析或 AI 建议都必须由用户确认后调用一次
-  function execIntent(intent) {
+  function execIntent(intent, reportFailure) {
+    const before = toastRevision;
+    const ok = performIntent(intent);
+    // Pass the validation error to batch callers before later successes replace it.
+    if (!ok && before !== toastRevision) reportFailure?.(toastMessage.value);
+    return ok;
+  }
+
+  function performIntent(intent) {
     if (!intent) return false;
     const p = intent.payload || {};
     switch (intent.kind) {
@@ -2465,7 +2478,7 @@ export function useWorkbench() {
       }
       case 'todo': {
         const task = addTodo(p.text || '新任务', {
-          bucket: 'today', date: p.date, time: p.time, priority: p.priority, tag: p.tag, text: p.text
+          bucket: 'today', date: p.date, time: p.time ?? '', priority: p.priority, tag: p.tag, text: p.text
         });
         if (task) showToast(`已添加待办「${task.text}」`);
         return Boolean(task);
@@ -2526,27 +2539,6 @@ export function useWorkbench() {
   }
 
   // 备份导入与导出（完整工作台 Bundle + 向下兼容旧版纯 state 备份；绝不包含 AI 密钥）
-  function sanitizeBlocksLayout(raw) {
-    const defaults = DEFAULT_BLOCKS.map(b => ({ ...b }));
-    if (!Array.isArray(raw)) return defaults;
-    const byId = new Map(defaults.map(b => [b.id, b]));
-    const ordered = [];
-    for (const item of raw) {
-      if (item && byId.has(item.id)) {
-        const base = byId.get(item.id);
-        const span = [4, 6, 8, 12].includes(Number(item.span)) ? Number(item.span) : base.span;
-        ordered.push({ ...base, span });
-        byId.delete(item.id);
-      }
-    }
-    if (byId.has('role-hub')) {
-      ordered.unshift(byId.get('role-hub'));
-      byId.delete('role-hub');
-    }
-    for (const rest of byId.values()) ordered.push(rest);
-    return ordered;
-  }
-
   function exportBackupData({ full = false } = {}) {
     try {
       const raw = !store.canWrite;
@@ -2569,7 +2561,7 @@ export function useWorkbench() {
         const backup = full ? {
           format: 'lime-workbench-bundle', bundleVersion: 1, exportedAt: Date.now(),
           state: data, extState: decodeExtensions(toRaw(extState)),
-          blocks: blocks.value.map(({ id, span }) => ({ id, span })), appearance: toRaw(appearance)
+          blocks: layoutItems(blocks.value), layoutCustomized: !followsRole(), appearance: toRaw(appearance)
         } : data;
         const limit = full ? MAX_BUNDLE_CHARS : MAX_BACKUP_CHARS;
         json = JSON.stringify(backup, null, 2);
@@ -2590,8 +2582,6 @@ export function useWorkbench() {
     }
   }
 
-  // Stage preferences before the paired database write. Restore only our own writes on
-  // failure: another tab may have already replaced either preference in the meantime.
   function importBundle(bundle, previous) {
     if (bundle.bundleVersion !== 1 || !Array.isArray(bundle.blocks) || !validateAppearance(bundle.appearance)) {
       throw new Error('无效工作台备份');
@@ -2600,32 +2590,10 @@ export function useWorkbench() {
     const ext = decodeExtensions(bundle.extState);
     const layout = sanitizeBlocksLayout(bundle.blocks);
     const prefs = { ...bundle.appearance, opacity: Math.max(0.45, bundle.appearance.opacity), motion: 'system' };
-    const encoded = JSON.stringify(layout.map(({ id, span }) => ({ id, span })));
-    let committed = false;
-    const staged = new Map();
-    try {
-      localStore.setItem(BLOCKS_LAYOUT_KEY, encoded);
-      staged.set(BLOCKS_LAYOUT_KEY, encoded);
-      if (!saveAppearance(prefs, localStore)) throw new Error('外观写入失败');
-      staged.set(APPEARANCE_STORAGE_KEY, localStore.getItem(APPEARANCE_STORAGE_KEY));
-      committed = persist(imported, ext, { replacement: true });
-    } catch {
-      showToast('看板布局或外观保存失败，未导入工作台记录');
-    } finally {
-      if (!committed) {
-        for (const [key, value] of staged) {
-          try {
-            if (localStore.getItem(key) !== value) continue;
-            if (previous.get(key) === null) localStore.removeItem(key);
-            else localStore.setItem(key, previous.get(key));
-          } catch { showToast('导入失败，部分偏好未能恢复，请刷新并核对'); }
-        }
-      }
-    }
+    const customized = bundle.layoutCustomized !== false;
+    const committed = commitDashboard({ layout, customized, prefs, previous },
+      () => persist(imported, ext, { replacement: true }));
     if (!committed) return false;
-    blocks.value = layout;
-    Object.assign(appearance, prefs);
-    syncThemeDOM();
     showToast('完整工作台备份已成功导入');
     return true;
   }
@@ -2749,6 +2717,7 @@ export function useWorkbench() {
 
   function clearAllData() {
     if (!persist(defaultState(), null, { replacement: true, reset: true })) return false;
+    layoutCustomized = false;
     blocks.value = DEFAULT_BLOCKS.map(b => ({ ...b }));
     standupDraft.blockers = '';
     standupDraft.highlights = '';
@@ -2778,14 +2747,8 @@ export function useWorkbench() {
     replacementRevision,
     nowTick,
     nowDate,
-    currentPage,
-    todoFilter,
-    toolboxTarget,
-    openToolbox,
-    focusEntity,
-    openEntity,
+    ...navigation,
     railCollapsed,
-    mobileDrawerOpen,
     breakOpen,
     ledgerDialogOpen,
     editingLedgerRecord,
@@ -2858,7 +2821,6 @@ export function useWorkbench() {
     triggerUndo,
     execIntent,
     execShortcut,
-    goto,
     toggleRailCollapsed,
     updateAppearance,
     toggleDarkTheme,

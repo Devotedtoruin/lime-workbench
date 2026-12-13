@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
+import { useEntityPrefill, preventRepeatedSubmit } from '../composables/useEntityPrefill.js';
 import { HABIT_ICONS, isDone, streakOf, recentDays } from '../../js/habits.js';
 import ProgressRing from '../components/ProgressRing.vue';
 
@@ -13,11 +14,13 @@ const waterError = ref('');
 const stepsError = ref('');
 const habitError = ref('');
 
-onMounted(() => {
-  const waterPrefill = wb.consumePrefill('water');
-  if (waterPrefill?.ml) customWater.value = String(waterPrefill.ml);
-  const stepsPrefill = wb.consumePrefill('steps');
-  if (stepsPrefill?.steps) stepInput.value = String(stepsPrefill.steps);
+const waterField = useEntityPrefill(wb, 'water', ({ ml }) => {
+  waterError.value = '';
+  if (ml != null || customWater.value === '') customWater.value = String(ml ?? 250);
+});
+const stepsField = useEntityPrefill(wb, 'steps', ({ steps }) => {
+  stepsError.value = '';
+  if (steps != null) stepInput.value = String(steps);
 });
 
 const weekData = computed(() => {
@@ -157,7 +160,8 @@ function streakText(habit) {
           </button>
         </div>
         <form class="custom-water" novalidate @submit.prevent="addCustomWater">
-          <input v-model="customWater" class="input numeric" :class="{ 'is-invalid': waterError }" type="number" min="1" max="5000" step="1" inputmode="numeric" placeholder="自定义 ml，如 350" @input="waterError = ''" />
+          <input ref="waterField" v-model="customWater" class="input numeric" :class="{ 'is-invalid': waterError }" type="number" min="1" max="5000" step="1" inputmode="numeric" placeholder="自定义 ml，如 350"
+            aria-label="饮水量（毫升）" @keydown.enter="preventRepeatedSubmit" @input="waterError = ''" />
           <button class="btn btn-primary btn-sm" type="submit">记录</button>
         </form>
         <p v-if="waterError" class="field-error">{{ waterError }}</p>
@@ -181,7 +185,8 @@ function streakText(habit) {
         </div>
         <div class="habit-track"><i :style="{ transform: `scaleX(${wb.stepsPercent.value / 100})` }"></i></div>
         <form class="custom-water" novalidate @submit.prevent="saveSteps">
-          <input v-model="stepInput" class="input numeric" :class="{ 'is-invalid': stepsError }" type="number" min="0" max="200000" step="1" inputmode="numeric" placeholder="今天的累计步数，如 6000" @input="stepsError = ''" />
+          <input ref="stepsField" v-model="stepInput" class="input numeric" :class="{ 'is-invalid': stepsError }" type="number" min="0" max="200000" step="1" inputmode="numeric" placeholder="今天的累计步数，如 6000"
+            aria-label="今日总步数" @keydown.enter="preventRepeatedSubmit" @input="stepsError = ''" />
           <button class="btn btn-primary btn-sm" type="submit">更新</button>
         </form>
         <p v-if="stepsError" class="field-error">{{ stepsError }}</p>

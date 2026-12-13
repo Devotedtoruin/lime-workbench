@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { asset } from '../lib/assets.js';
 import { useWorkbench } from '../composables/useWorkbench.js';
+import { useEntityFocus } from '../composables/useEntityFocus.js';
 import { CATEGORIES, categoryIcon, displayCategoryName, normalizeLedgerCategory } from '../../js/command.js';
 import LedgerCharts from '../components/LedgerCharts.vue';
 import VirtualList from '../components/VirtualList.vue';
@@ -68,23 +69,31 @@ function removeCustomCat(c) {
   if (catFilter.value !== null && categoryKey(catFilter.value) === categoryKey(c)) catFilter.value = null;
 }
 
-const filtered = computed(() => {
-  const nowMonth = wb.todayStr.value.slice(0, 7);
-  const q = searchQuery.value.trim().toLowerCase();
-  const targetCat = catFilter.value === null ? null : categoryKey(catFilter.value);
-  return wb.state.ledger
-    .filter(r => {
-      if (filter.value === 'month' && !r.date.startsWith(nowMonth)) return false;
-      if (filter.value === 'income' && r.type !== 'income') return false;
-      if (filter.value === 'expense' && r.type !== 'expense') return false;
-      if (targetCat !== null && categoryKey(r.cat) !== targetCat) return false;
-      if (q) {
-        const hay = `${r.note || ''} ${r.cat || ''} ${r.date || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    })
-    .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+const month = computed(() => wb.todayStr.value.slice(0, 7));
+const query = computed(() => searchQuery.value.trim().toLowerCase());
+const targetCat = computed(() => catFilter.value === null ? null : categoryKey(catFilter.value));
+function matchesRange(r) {
+  if (filter.value === 'month') return r.date.startsWith(month.value);
+  return filter.value === 'all' || r.type === filter.value;
+}
+function matchesCategory(r) {
+  return targetCat.value === null || categoryKey(r.cat) === targetCat.value;
+}
+function matchesQuery(r) {
+  return !query.value || `${r.note || ''} ${r.cat || ''} ${r.date || ''}`.toLowerCase().includes(query.value);
+}
+const filtered = computed(() => wb.state.ledger
+  .filter(r => matchesRange(r) && matchesCategory(r) && matchesQuery(r))
+  .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id));
+
+const { listRef, highlightedId } = useEntityFocus(wb, 'ledger', {
+  records: () => wb.state.ledger,
+  rows: filtered,
+  reveal(record) {
+    if (!matchesRange(record)) filter.value = 'all';
+    if (!matchesCategory(record)) catFilter.value = null;
+    if (!matchesQuery(record)) searchQuery.value = '';
+  }
 });
 
 const summary = computed(() => {
@@ -116,7 +125,6 @@ function catName(c) {
 
 /* ---------------- 固定账目与每月订阅模板 ---------------- */
 const templateDate = ref(wb.todayStr.value);
-const month = computed(() => wb.todayStr.value.slice(0, 7));
 const pendingIds = computed(() => new Set(wb.pendingMonthlyBills.value.map(bill => bill.id)));
 const monthlyDateValid = computed(() => templateDate.value.startsWith(`${month.value}-`));
 watch(wb.todayStr, (today, previous) => {
@@ -210,43 +218,87 @@ function useTemplate(template) {
 </script>
 
 <template>
-  <div class="page-shell">
+  <div class="page-shell ledger-page">
     <header class="page-head">
       <div>
         <h1>账本</h1>
-        <p class="sub">记录日常收支、预算与固定订阅，支持自定义分类与图表统计。</p>
+        <p class="sub">收支流水、预算与固定订阅</p>
       </div>
       <button class="btn btn-primary" type="button" @click="wb.openLedgerDialog()">
         <img :src="asset('assets/icons/plus.svg')" alt="" />记一笔
       </button>
     </header>
 
-    <!-- 月度收支趋势折线图 & 消费类别环形图 & 月度预算警戒线 -->
-    <section class="panel glass rim charts-panel">
-      <div class="panel-head">
-        <h2 class="panel-title">
-          <img :src="asset('assets/icons/activity.svg')" alt="" />收支趋势与结构
-        </h2>
-        <span class="panel-sub">预算水位 · 收支折线 · 分类占比</span>
+    <section class="panel glass rim overview" aria-label="所选范围汇总">
+      <div class="overview-stat">
+        <small>支出</small>
+        <strong class="numeric is-expense">{{ money(summary.expense) }}</strong>
       </div>
-      <LedgerCharts />
+      <div class="overview-stat">
+        <small>收入</small>
+        <strong class="numeric is-income">{{ money(summary.income) }}</strong>
+      </div>
+      <div class="overview-stat">
+        <small>结余</small>
+        <strong class="numeric">{{ money(summary.balance) }}</strong>
+      </div>
     </section>
 
     <div class="ledger-top">
-      <!-- 所选范围收支汇总 -->
-      <section class="panel glass rim overview" aria-label="所选范围汇总">
-        <div class="overview-stat">
-          <small>所选范围支出</small>
-          <strong class="numeric is-expense">{{ money(summary.expense) }}</strong>
+      <section class="panel glass rim ledger-list-panel">
+        <div class="list-head">
+          <h2>流水记录 <span v-if="filtered.length" class="badge numeric">{{ filtered.length }}</span></h2>
+          <div class="segmented" role="group" aria-label="流水范围">
+            <button type="button" :class="{ 'is-active': filter === 'month' }" :aria-pressed="filter === 'month'" @click="filter = 'month'">本月</button>
+            <button type="button" :class="{ 'is-active': filter === 'expense' }" :aria-pressed="filter === 'expense'" @click="filter = 'expense'">支出</button>
+            <button type="button" :class="{ 'is-active': filter === 'income' }" :aria-pressed="filter === 'income'" @click="filter = 'income'">收入</button>
+            <button type="button" :class="{ 'is-active': filter === 'all' }" :aria-pressed="filter === 'all'" @click="filter = 'all'">全部</button>
+          </div>
         </div>
-        <div class="overview-stat">
-          <small>所选范围收入</small>
-          <strong class="numeric is-income">{{ money(summary.income) }}</strong>
+        <div class="list-filters">
+          <input v-model="searchQuery" class="input ledger-search" type="search" placeholder="搜索备注或分类…" aria-label="搜索账目" />
+          <select v-model="catFilter" class="input ledger-cat-select" aria-label="按分类筛选">
+            <option :value="null">全部分类</option>
+            <option v-for="c in categories" :key="c" :value="c">{{ catName(c) }}</option>
+          </select>
         </div>
-        <div class="overview-stat">
-          <small>当期结余</small>
-          <strong class="numeric">{{ money(summary.balance) }}</strong>
+        <div v-if="!filtered.length" class="empty list-empty">
+          <span class="empty-art" aria-hidden="true"><img :src="asset('assets/icons/wallet-cards.svg')" alt="" /></span>
+          <strong>所选范围暂无账目</strong>
+          <p>记下办公支出与收入后，这里会按时间列出。</p>
+          <button class="btn btn-soft btn-sm" type="button" @click="wb.openLedgerDialog()">记一笔</button>
         </div>
+        <VirtualList
+          v-else
+          :key="JSON.stringify([filter, catFilter, searchQuery])"
+          ref="listRef"
+          :items="filtered"
+          :item-height="60"
+          :threshold="80"
+          max-height="600px"
+          tag="ul"
+          list-class="ledger-list"
+        >
+          <template #default="{ item: r, index }">
+            <li :data-vlist-index="index" :aria-posinset="index + 1" :aria-setsize="filtered.length"
+              :data-entity-id="r.id" tabindex="-1" :class="{ 'is-highlighted': highlightedId === r.id }">
+              <span class="ledger-cat"><img :src="asset(`assets/icons/${categoryIcon(r.cat)}.svg`)" alt="" /></span>
+              <div class="ledger-copy">
+                <strong>{{ r.note }}</strong>
+                <small class="numeric">{{ r.date }} · {{ catName(r.cat) }}</small>
+              </div>
+              <span class="ledger-amount numeric" :class="r.type">{{ r.type === 'income' ? '+' : '-' }}{{ money(r.amount) }}</span>
+              <div class="ledger-row-actions">
+                <button class="btn-icon" type="button" title="编辑账目" aria-label="编辑账目" @click="wb.openLedgerDialog(r)">
+                  <img :src="asset('assets/icons/pencil.svg')" alt="" />
+                </button>
+                <button class="btn-icon is-danger" type="button" title="删除账目" aria-label="删除账目" @click="wb.deleteLedgerRecord(r.id)">
+                  <img :src="asset('assets/icons/trash.svg')" alt="" />
+                </button>
+              </div>
+            </li>
+          </template>
+        </VirtualList>
       </section>
 
       <!-- 记一笔表单 -->
@@ -319,6 +371,16 @@ function useTemplate(template) {
         <p v-if="showCustomCatForm && customCatError" class="field-error" role="alert">{{ customCatError }}</p>
       </section>
     </div>
+
+    <section class="panel glass rim charts-panel">
+      <div class="panel-head">
+        <h2 class="panel-title">
+          <img :src="asset('assets/icons/activity.svg')" alt="" />收支趋势与结构
+        </h2>
+        <span class="panel-sub">预算水位 · 收支折线 · 分类占比</span>
+      </div>
+      <LedgerCharts />
+    </section>
 
     <section class="panel glass rim templates-panel">
       <div class="panel-head">
@@ -445,74 +507,13 @@ function useTemplate(template) {
         <p v-if="templateError" class="field-error template-error" role="alert">{{ templateError }}</p>
       </form>
     </section>
-
-    <div class="list-head">
-      <h2>流水记录 <span v-if="filtered.length" class="badge numeric">{{ filtered.length }}</span></h2>
-      <div class="list-filters">
-        <input
-          v-model="searchQuery"
-          class="input ledger-search"
-          type="search"
-          placeholder="搜索备注或分类…"
-          aria-label="搜索账目"
-        />
-        <select v-model="catFilter" class="input ledger-cat-select" aria-label="按分类筛选">
-          <option :value="null">全部分类</option>
-          <option v-for="c in categories" :key="c" :value="c">{{ catName(c) }}</option>
-        </select>
-        <div class="segmented">
-          <button type="button" :class="{ 'is-active': filter === 'month' }" @click="filter = 'month'">本月</button>
-          <button type="button" :class="{ 'is-active': filter === 'expense' }" @click="filter = 'expense'">支出</button>
-          <button type="button" :class="{ 'is-active': filter === 'income' }" @click="filter = 'income'">收入</button>
-          <button type="button" :class="{ 'is-active': filter === 'all' }" @click="filter = 'all'">全部</button>
-        </div>
-      </div>
-    </div>
-
-    <section class="panel glass rim ledger-list-panel">
-      <div v-if="!filtered.length" class="empty list-empty">
-        <span class="empty-art" aria-hidden="true"><img :src="asset('assets/icons/wallet-cards.svg')" alt="" /></span>
-        <strong>所选范围暂无账目</strong>
-        <p>记下办公支出与收入后，这里会按时间列出。</p>
-        <button class="btn btn-soft btn-sm" type="button" @click="wb.openLedgerDialog()">记一笔</button>
-      </div>
-      <VirtualList
-        v-else
-        :key="JSON.stringify([filter, catFilter, searchQuery])"
-        :items="filtered"
-        :item-height="60"
-        :threshold="80"
-        max-height="600px"
-        tag="ul"
-        list-class="ledger-list"
-      >
-        <template #default="{ item: r, index }">
-          <li :data-vlist-index="index" :aria-posinset="index + 1" :aria-setsize="filtered.length">
-            <span class="ledger-cat"><img :src="asset(`assets/icons/${categoryIcon(r.cat)}.svg`)" alt="" /></span>
-            <div class="ledger-copy">
-              <strong>{{ r.note }}</strong>
-              <small class="numeric">{{ r.date }} · {{ catName(r.cat) }}</small>
-            </div>
-            <span class="ledger-amount numeric" :class="r.type">{{ r.type === 'income' ? '+' : '-' }}{{ money(r.amount) }}</span>
-            <div class="ledger-row-actions">
-              <button class="btn-icon" type="button" title="编辑账目" aria-label="编辑账目" @click="wb.openLedgerDialog(r)">
-                <img :src="asset('assets/icons/pencil.svg')" alt="" />
-              </button>
-              <button class="btn-icon is-danger" type="button" title="删除账目" aria-label="删除账目" @click="wb.deleteLedgerRecord(r.id)">
-                <img :src="asset('assets/icons/trash.svg')" alt="" />
-              </button>
-            </div>
-          </li>
-        </template>
-      </VirtualList>
-    </section>
   </div>
 </template>
 
 <style scoped>
 .ledger-top {
   display: grid;
-  grid-template-columns: minmax(0, .95fr) minmax(320px, 1.05fr);
+  grid-template-columns: minmax(0, 1.45fr) minmax(340px, 1fr);
   gap: var(--shell-gap);
   align-items: start;
 }
@@ -546,7 +547,7 @@ function useTemplate(template) {
 .amount-wrap b { color: var(--muted); font-weight: 600; }
 .amount-wrap input { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .cat-grid { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.cat-chip-wrap { position: relative; display: inline-flex; align-items: center; }
+.cat-chip-wrap { position: relative; display: inline-flex; align-items: center; max-width: 100%; overflow-wrap: anywhere; }
 .cat-chip {
   display: inline-flex; align-items: center; gap: 5px;
   min-height: 32px; padding: 0 10px; border-radius: 8px;
@@ -567,7 +568,7 @@ function useTemplate(template) {
 .cat-del:hover img { opacity: 1; }
 .cat-add-btn { border-style: dashed; color: var(--muted); }
 .custom-cat-form { display: flex; gap: 8px; }
-.custom-cat-form .input { flex: 1; min-height: 34px; }
+.custom-cat-form .input { flex: 1; min-width: 0; min-height: 34px; }
 
 .pending-bills-box {
   margin-bottom: 16px; padding: 14px 16px; border-radius: 14px;
@@ -587,7 +588,7 @@ function useTemplate(template) {
 .pending-bills-title strong { font-size: var(--text-sm); font-weight: 700; color: var(--brand-deep); }
 .pending-bills-title small { font-size: var(--text-2xs); color: var(--muted); }
 .pending-bills-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 8px; position: relative;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 370px), 1fr)); gap: 8px; position: relative;
 }
 .pending-bill-card {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -598,6 +599,7 @@ function useTemplate(template) {
   display: flex; align-items: center; gap: 9px; min-width: 0;
 }
 .pending-bill-info strong { display: block; font-size: var(--text-body); font-weight: 650; }
+.pending-bill-info, .renewal-copy, .template-copy { overflow-wrap: anywhere; }
 .pending-bill-info small { font-size: var(--text-2xs); color: var(--muted); }
 .pending-bill-right {
   display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
@@ -616,19 +618,20 @@ function useTemplate(template) {
 }
 .preset-sub-btn:hover { border-color: var(--brand); color: var(--brand-deep); background: var(--brand-pale); }
 
-.list-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-top: 4px; }
+.list-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 16px 20px 10px; }
 .list-head h2 { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-md); font-weight: 700; }
-.list-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ledger-search { width: 170px; min-height: 36px; }
-.ledger-cat-select { width: auto; min-width: 118px; min-height: 36px; }
-.ledger-list-panel { padding: 4px 0; }
+.list-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(112px, 35%); gap: 8px; padding: 0 20px 12px; border-bottom: 1px solid var(--line); }
+.ledger-search, .ledger-cat-select { min-width: 0; min-height: 36px; }
+.ledger-list-panel { padding: 0; min-width: 0; }
 .list-empty { max-width: none; margin: 0; padding: 40px 24px; border-top: 1px solid var(--line); }
 :deep(.ledger-list) { list-style: none; margin: 0; padding: 0 20px; position: relative; }
-:deep(.ledger-list > li) { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+:deep(.ledger-list.virtual-flat-list) { max-height: 600px; overflow-y: auto; }
+:deep(.ledger-list > li) { display: flex; align-items: center; gap: 12px; padding: 12px 8px; margin: 0 -8px; border-bottom: 1px solid var(--line); }
+:deep(.ledger-list > li.is-highlighted) { background: var(--brand-pale); box-shadow: inset 3px 0 0 var(--brand); border-radius: 10px; }
 :deep(.ledger-list > li:last-child) { border-bottom: 0; }
 .ledger-cat { width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--line); }
 .ledger-cat img { width: 16px; height: 16px; opacity: .7; }
-.ledger-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ledger-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .ledger-copy strong { font-size: var(--text-body); font-weight: 600; overflow-wrap: anywhere; }
 .ledger-copy small { font-size: var(--text-meta); color: var(--muted); }
 .ledger-amount { font-size: 14.5px; font-weight: 700; white-space: nowrap; }
@@ -647,7 +650,7 @@ function useTemplate(template) {
 .renewal-copy small { font-size: var(--text-meta); color: var(--muted); }
 .template-tools { display: flex; align-items: flex-end; justify-content: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .template-date { min-width: 170px; }
-.template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px; position: relative; }
+.template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 8px; position: relative; }
 .template-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
 .template-head { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .template-icon { width: 32px; height: 32px; flex: 0 0 32px; display: grid; place-items: center; border-radius: 9px; background: var(--surface); border: 1px solid var(--line); }
@@ -668,13 +671,34 @@ function useTemplate(template) {
   .ledger-top { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
-  .overview { grid-template-columns: minmax(0, 1fr); }
-  .overview-stat + .overview-stat { padding-left: 0; padding-top: 10px; border-left: 0; border-top: 1px solid var(--line); }
+  .ledger-page { gap: 12px; }
+  .ledger-page .page-head { align-items: center; }
+  .overview { padding: 12px 14px; gap: 8px; }
+  .overview-stat { gap: 3px; }
+  .overview-stat + .overview-stat { padding-left: 8px; }
+  .overview-stat strong { font-size: clamp(14px, 4vw, 18px); }
+  .list-head { padding: 14px 14px 10px; }
+  .list-filters { padding-inline: 14px; }
+  .list-head .segmented button { padding: 0 9px; }
+  :deep(.ledger-list) { padding: 0 14px; }
+  :deep(.ledger-list > li) { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 4px 10px; }
+  .ledger-cat { grid-row: 1 / 3; }
+  .ledger-amount { grid-column: 2; white-space: normal; overflow-wrap: anywhere; }
+  .ledger-row-actions { grid-column: 3; grid-row: 1 / 3; }
   .entry-form { grid-template-columns: minmax(0, 1fr); }
   .template-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  :deep(.ledger-list) { padding: 0 14px; }
-  .ledger-search { flex: 1; }
-  .pending-bill-card { flex-direction: column; align-items: flex-start; }
-  .pending-bill-right { width: 100%; justify-content: flex-end; }
+  .charts-panel .panel-head, .charts-panel :deep(.budget-edit-form), .renewal-row { flex-wrap: wrap; }
+  .pending-bill-card, .template-card { flex-direction: column; align-items: stretch; }
+  .pending-bill-right, .template-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .preset-sub-chips { flex-basis: 100%; }
+}
+@media (max-width: 380px) {
+  .overview, .template-form { grid-template-columns: minmax(0, 1fr); }
+  .overview-stat { flex-direction: row; justify-content: space-between; align-items: baseline; }
+  .overview-stat + .overview-stat { border: 0; padding: 0; }
+  .ledger-cat { display: none; }
+  :deep(.ledger-list > li) { grid-template-columns: minmax(0, 1fr) auto; }
+  .ledger-amount { grid-column: 1; }
+  .ledger-row-actions { grid-column: 2; }
 }
 </style>
