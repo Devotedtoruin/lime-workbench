@@ -58,3 +58,6 @@ lime-workbench-*.json
 .aistudio/
 _brain/
 *.tmpdir/
+.superpowers/
+.armor-snapshots/
+.agents/
